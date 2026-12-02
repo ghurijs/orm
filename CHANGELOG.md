@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0-alpha.7
+
+- fix: `QuerySet.update()` is a reliable compare-and-set on Postgres. Two connections running
+  `filter({ pk, status: 'READY' }).update({ status: 'RUNNING' })` at the same moment could both get `1` back, so
+  code that claims a row that way (the `@ghuri/tasks` database backend, for one) could run it twice. A plain
+  filter is now written into the UPDATE's own `WHERE` (`UPDATE t AS "U0" SET … WHERE "U0".x = …`), which Postgres
+  re-checks after waiting for a concurrent update; before, the conditions sat in a `pk IN (SELECT …)` subquery,
+  which it does not re-check. Filters that need a join, an annotation, an aggregate or a slice still use the
+  subquery. SQLite, D1 and PGlite were not affected: they run one statement at a time.
+
 ## 0.1.0-alpha.6
 
 - fix: a cascading delete no longer fails on D1 when rows it deletes point at each other through `SET_NULL`,
