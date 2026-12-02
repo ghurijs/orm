@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0-alpha.8
+
+- fix: a plain `delete()` re-checks its filter on Postgres. A delete of a model nothing depends on is one `DELETE`
+  statement; its filter sat in `pk IN (SELECT …)`, which Postgres does not re-check after waiting for a concurrent
+  `UPDATE` of the row, so `filter({ pk, status: 'READY' }).delete()` could remove a row another connection had just
+  moved out of `READY`. The filter is now in the `DELETE`'s own `WHERE` (`DELETE FROM t AS "U0" WHERE "U0".x = …`),
+  as `update()`'s has been since 0.1.0-alpha.7.
+- Not changed, and the same as Django: a delete that has to collect rows first (the model has cascades, protected
+  or set-null relations, or delete signal receivers) reads the rows and then deletes them by primary key, so its
+  filter is not re-checked in between, and every caller that collected a row sends its delete signals even when
+  another connection removed the row first. Claim such a row with `update()` before deleting it.
+
 ## 0.1.0-alpha.7
 
 - fix: `QuerySet.update()` is a reliable compare-and-set on Postgres. Two connections running
