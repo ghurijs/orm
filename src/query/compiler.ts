@@ -1294,14 +1294,17 @@ export function compileUpdate(state: QueryState, compiler: Compiler, values: Rec
 }
 
 /**
- * The filter of an UPDATE as conditions on the updated table itself (`UPDATE t AS U0 SET … WHERE U0.x = …`), or
+ * The filter of an UPDATE or DELETE as conditions on the target table itself (`UPDATE t AS U0 SET … WHERE U0.x = …`), or
  * null when it needs a join, an annotation, an aggregate or a slice (then `pk IN (SELECT …)` is used).
  *
- * The direct form is what makes `update()` a compare-and-set: under Postgres's READ COMMITTED, an UPDATE that
+ * The direct form is what makes `update()` (and a plain `delete()`) a compare-and-set: under Postgres's READ COMMITTED, an UPDATE that
  * waited for a concurrent one re-checks its own WHERE against the new row version, but not a subquery's, so
  * `WHERE id IN (SELECT id … WHERE status = 'READY')` lets two concurrent updates both report one row.
  */
-function compileDirectWhere(state: QueryState, compiler: Compiler): { alias: string; where: Sql } | null {
+export function compileDirectWhere(
+  state: QueryState,
+  compiler: Compiler,
+): { alias: string; where: Sql } | null {
   if (!state.where.length || state.isNone || isSliced(state) || state.annotations.length) return null
   const alias = 'U0'
   // Its own compiler: a failed attempt must not shift the aliases of the subquery form.
