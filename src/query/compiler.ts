@@ -1276,10 +1276,52 @@ export function compileUpdate(state: QueryState, compiler: Compiler, values: Rec
     }
     assignments.push(new Sql().append(ident(field.column)).append(' = ').append(rhs))
   }
+  const direct = compileDirectWhere(state, compiler)
+  if (direct) {
+    return new Sql(['UPDATE '])
+      .append(ident(meta.dbTable))
+      .append(' AS ')
+      .append(ident(direct.alias))
+      .append(' SET ')
+      .append(Sql.join(assignments))
+      .append(' WHERE ')
+      .append(direct.where)
+  }
   const out = new Sql(['UPDATE ']).append(ident(meta.dbTable)).append(' SET ').append(Sql.join(assignments))
   const pks = compilePkSubquery(state, compiler)
   if (pks) out.append(' WHERE ').append(ident(meta.pk.column)).append(' IN (').append(pks).append(')')
   return out
+}
+
+/**
+ * The filter of an UPDATE as conditions on the updated table itself (`UPDATE t AS U0 SET … WHERE U0.x = …`), or
+ * null when it needs a join, an annotation, an aggregate or a slice (then `pk IN (SELECT …)` is used).
+ *
+ * The direct form is what makes `update()` a compare-and-set: under Postgres's READ COMMITTED, an UPDATE that
+ * waited for a concurrent one re-checks its own WHERE against the new row version, but not a subquery's, so
+ * `WHERE id IN (SELECT id … WHERE status = 'READY')` lets two concurrent updates both report one row.
+ */
+function compileDirectWhere(state: QueryState, compiler: Compiler): { alias: string; where: Sql } | null {
+  if (!state.where.length || state.isNone || isSliced(state) || state.annotations.length) return null
+  const alias = 'U0'
+  // Its own compiler: a failed attempt must not shift the aliases of the subquery form.
+  const scope = Scope.root(new Compiler(compiler.dialect, compiler.features), state.model, alias)
+  scope.noJoins = true
+  const parts: Sql[] = []
+  try {
+    for (const q of state.where) {
+      const s = scope.compileQ(q)
+      if (s.isEmpty) continue
+      if (s.containsAggregate) return null
+      parts.push(new Sql(['(']).append(s).append(')'))
+    }
+  } catch (err) {
+    // A filter across a relation (`author__name`): only the subquery form can join.
+    if (err instanceof FieldError) return null
+    throw err
+  }
+  if (!parts.length || scope.joins.length) return null
+  return { alias, where: Sql.join(parts, ' AND ') }
 }
 
 /** Map a raw row to a model instance according to a ModelPlan. */
