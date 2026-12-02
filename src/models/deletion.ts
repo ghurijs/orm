@@ -10,7 +10,7 @@ import {
   SET_DEFAULT,
   SET_NULL,
 } from '../fields/related'
-import { Compiler, compilePkSubquery } from '../query/compiler'
+import { Compiler, compileDirectWhere, compilePkSubquery } from '../query/compiler'
 import type { QuerySet } from '../query/queryset'
 import { ident, Sql } from '../query/sql'
 import { postDelete, preDelete } from '../signals'
@@ -235,9 +235,15 @@ export class Collector {
         for (const qs of this.fastDeletes) {
           const compiler = new Compiler(d, conn.features)
           const meta = qs.model._meta
-          const sub = compilePkSubquery({ ...qs.state, ordering: [] }, compiler)
           const q = new Sql(['DELETE FROM ']).append(ident(meta.dbTable))
-          if (sub) q.append(' WHERE ').append(ident(meta.pk.column)).append(' IN (').append(sub).append(')')
+          // A plain filter goes into the DELETE's own WHERE, which Postgres re-checks after waiting for a
+          // concurrent UPDATE of the row; conditions inside `pk IN (SELECT …)` are not re-checked.
+          const direct = compileDirectWhere({ ...qs.state, ordering: [] }, compiler)
+          if (direct) q.append(' AS ').append(ident(direct.alias)).append(' WHERE ').append(direct.where)
+          else {
+            const sub = compilePkSubquery({ ...qs.state, ordering: [] }, compiler)
+            if (sub) q.append(' WHERE ').append(ident(meta.pk.column)).append(' IN (').append(sub).append(')')
+          }
           const { sql, params } = q.render(d)
           bump(qs.model, (await conn.execute(sql, params)).rowsAffected ?? 0)
         }
