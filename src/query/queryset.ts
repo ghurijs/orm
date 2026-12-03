@@ -18,6 +18,7 @@ import {
   Scope,
 } from './compiler'
 import { Aggregate, Expression, type OrderBy, Q, type QNode } from './expressions'
+import { pkIn, pkMatch, pkWidth } from './pk'
 import { Prefetch, prefetchRelatedObjects } from './prefetch'
 import { ident, Sql } from './sql'
 
@@ -439,9 +440,19 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         if (e.source !== '*') {
           const src = e.source as string
           const ann = plan.annotations.find((a) => a.name === src)
-          const fld = plan.fields.find(
+          const meta = this.model._meta
+          let fld = plan.fields.find(
             (f) => f.field.name === src || f.field.attname === src || (src === 'pk' && f.field.primaryKey),
           )
+          if (!fld && src === 'pk' && meta.isCompositePk) {
+            // Count('pk') counts the first member; other aggregates of a composite key raise.
+            if (e.fn !== 'COUNT') {
+              const name = e.fn.charAt(0) + e.fn.slice(1).toLowerCase()
+              throw new TypeError(`${name} expression does not support composite primary keys.`)
+            }
+            if (e.distinct) throw new TypeError("COUNT(DISTINCT) doesn't support composite primary keys")
+            fld = plan.fields.find((f) => f.field === meta.pkFields[0])
+          }
           const alias = ann?.alias ?? fld?.alias
           if (!alias)
             throw new FieldError(`Cannot aggregate over '${src}' on a sliced/distinct/grouped queryset.`)
@@ -561,13 +572,15 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     const conn = await this.connection()
     const d = conn.dialect
     const pk = meta.pk
+    const composite = meta.isCompositePk
     const using = this.db
     await atomic(
       async () => {
         const tx = await connections.get(using)
-        const withPk = objs.filter(
-          (o) => (o as any)[pk.attname] !== null && (o as any)[pk.attname] !== undefined,
-        )
+        // Composite keys have no generated member: every row is inserted with its key as given.
+        const withPk = composite
+          ? objs
+          : objs.filter((o) => (o as any)[pk.attname] !== null && (o as any)[pk.attname] !== undefined)
         const withoutPk = objs.filter((o) => !withPk.includes(o))
         for (const [group, includePk] of [
           [withPk, true],
@@ -596,7 +609,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
                 .append(Sql.join(rows))
             } else q.append(' DEFAULT VALUES')
             if (opts.ignoreConflicts) q.append(' ON CONFLICT DO NOTHING')
-            q.append(' RETURNING ').append(ident(pk.column))
+            if (!composite) q.append(' RETURNING ').append(ident(pk.column))
             const { sql, params } = q.render(d)
             const res = await tx.execute(sql, params)
             if (!includePk && !opts.ignoreConflicts) {
@@ -626,13 +639,15 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     const flds = fields.map((n) => {
       const f = meta.getForwardField(n)
       if (!f?.concrete) throw new FieldError(`bulkUpdate() can only be used with concrete fields ('${n}').`)
-      if (f.primaryKey) throw new FieldError('bulkUpdate() cannot be used with primary key fields.')
+      if (meta.isPkField(f)) throw new FieldError('bulkUpdate() cannot be used with primary key fields.')
       return f
     })
     const conn = await this.connection()
     const d = conn.dialect
     const pk = meta.pk
-    const perObj = flds.length * 2 + 1
+    const composite = meta.isCompositePk
+    const width = pkWidth(meta)
+    const perObj = flds.length * (width + 1) + width
     const size = Math.min(
       Math.max(1, Math.floor(conn.features.maxQueryParams / perObj)),
       opts.batchSize ?? Number.POSITIVE_INFINITY,
@@ -643,7 +658,8 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         const tx = await connections.get(this.db)
         for (const batch of chunk(objs, size)) {
           const sets = flds.map((f) => {
-            const cases = new Sql(['CASE ']).append(ident(pk.column))
+            // Composite keys use the searched form: CASE WHEN "a" = ? AND "b" = ? THEN … END
+            const cases = composite ? new Sql(['CASE']) : new Sql(['CASE ']).append(ident(pk.column))
             for (const o of batch) {
               const v = (o as any)[f.attname]
               let param = v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d)
@@ -652,7 +668,11 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
                 param = param.wrap('CAST(', ` AS ${t})`)
               cases
                 .append(' WHEN ')
-                .append(pk.dbParam((o as any)[pk.attname], d))
+                .append(
+                  composite
+                    ? pkMatch(meta, (o as unknown as BaseModel).pk, d)
+                    : pk.dbParam((o as any)[pk.attname], d),
+                )
                 .append(' THEN ')
                 .append(param)
             }
@@ -664,10 +684,13 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
             .append(' SET ')
             .append(Sql.join(sets))
             .append(' WHERE ')
-            .append(ident(pk.column))
-            .append(' IN (')
-            .append(Sql.join(batch.map((o) => pk.dbParam((o as any)[pk.attname], d))))
-            .append(')')
+            .append(
+              pkIn(
+                meta,
+                batch.map((o) => (o as unknown as BaseModel).pk),
+                d,
+              ),
+            )
           const { sql, params } = q.render(d)
           total += (await tx.execute(sql, params)).rowsAffected ?? 0
         }
@@ -681,6 +704,10 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
   async inBulk(ids?: unknown[], opts: { fieldName?: string } = {}): Promise<Map<unknown, T>> {
     const meta = this.model._meta
     const fieldName = opts.fieldName ?? 'pk'
+    if (fieldName === 'pk' && meta.isCompositePk)
+      throw new FieldError(
+        `inBulk() is not supported on ${meta.objectName}, which has a composite primary key; use filter({ pk__in: [...] }).`,
+      )
     const field = fieldName === 'pk' ? meta.pk : meta.getForwardField(fieldName)
     if (!field || !(field.unique || field.primaryKey))
       throw new FieldError(`inBulk()'s fieldName must be a unique field but '${fieldName}' isn't.`)

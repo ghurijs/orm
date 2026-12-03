@@ -1,7 +1,7 @@
 import type { FieldDeconstruction } from '../fields/base'
 import { fieldFromSpec } from '../fields/index'
 import type { ConstraintSpec, IndexSpec, ModelClass } from '../models/types'
-import { InvalidMigrationPlan, MigrationQuestionError } from './errors'
+import { InvalidMigrationPlan, MigrationError, MigrationQuestionError } from './errors'
 import type { MigrationGraph } from './graph'
 import { Migration } from './migration'
 import {
@@ -21,9 +21,12 @@ import {
   RenameField,
   RenameModel,
 } from './operations'
+import { compositePkChangeMessage } from './schema/base'
 import {
   ALTER_OPTION_KEYS,
   canonicalJson,
+  compositePkMembers,
+  compositePkSpec,
   fieldSpecsEqual,
   flattenFieldSpec,
   type ModelState,
@@ -236,6 +239,19 @@ export class MigrationAutodetector {
 
     // 2. renamed fields (kept models)
     for (const k of keptKeys) await this.detectRenamedFields(k)
+
+    // Migrating to or from a composite primary key, or changing its members, is not supported (as in Django).
+    for (const k of keptKeys) {
+      const om = this.working.models.get(k)!
+      const nm = to.models.get(k)!
+      const before = compositePkSpec(om)
+      const after = compositePkSpec(nm)
+      if (before === null && after === null) continue
+      const members = (ms: ModelState, names: string[] | null) =>
+        names === null ? null : JSON.stringify([...compositePkMembers(ms.fields)])
+      if (members(om, before) !== members(nm, after))
+        throw new MigrationError(compositePkChangeMessage(nm.label))
+    }
 
     // 3. table renames
     for (const k of keptKeys) {
@@ -520,7 +536,8 @@ export class MigrationAutodetector {
         for (const t of [targetKey(spec, ms.appLabel, ms.name), throughKey(spec, ms.appLabel)]) {
           if (!t || t === k || !created.has(t)) continue
           if (this.toState.models.get(t)!.appLabel !== ms.appLabel) continue
-          if (state.get(t) === 'visiting') {
+          // Members of a composite primary key must be created with the table: never split them out.
+          if (state.get(t) === 'visiting' && !compositePkMembers(ms.fields).has(name)) {
             const set = deferredFields.get(k) ?? new Set()
             set.add(name)
             deferredFields.set(k, set)
@@ -695,11 +712,12 @@ export class MigrationAutodetector {
       if (!first.requires.some(blocked)) continue
       const keep: Record<string, any> = {}
       const extracted: GenOp[] = []
+      const pkMembers = compositePkMembers(op.fields as Record<string, any>)
       for (const [name, spec] of Object.entries(op.fields)) {
         const t = targetKey(spec, app, op.name)
         const th = throughKey(spec, app)
         const reqs = [t, th].filter((x): x is string => !!x && x !== k).map((x) => `model:${x}`)
-        if (isRelationSpec(spec) && reqs.some(blocked)) {
+        if (isRelationSpec(spec) && reqs.some(blocked) && !pkMembers.has(name)) {
           extracted.push({
             app,
             op: new AddField({ modelName: op.name, name, field: flattenFieldSpec(spec) as any }),

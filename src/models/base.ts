@@ -7,8 +7,10 @@ import {
 import { connections, DEFAULT_DB_ALIAS } from '../db/connections'
 import { DatabaseError } from '../errors'
 import { type Field, isEmptyValue } from '../fields/base'
+import { CompositePrimaryKey } from '../fields/composite'
 import { ForeignKey, invalidRelatedError, type ManyToManyField, RelatedField } from '../fields/related'
 import { BigAutoField } from '../fields/scalar'
+import { isPkSet, pkEquals, pkMatch } from '../query/pk'
 import { type Dialect, ident, Sql } from '../query/sql'
 import { postSave, preSave } from '../signals'
 import { capfirst } from '../utils'
@@ -156,7 +158,7 @@ export class BaseModel {
         return f
       })
     } else if (!state.adding && state.deferred.size) {
-      updateFields = meta.concreteFields.filter((f) => !f.primaryKey && !state.deferred.has(f.attname))
+      updateFields = meta.concreteFields.filter((f) => !meta.isPkField(f) && !state.deferred.has(f.attname))
     }
     const using = opts.using ?? state.db ?? DEFAULT_DB_ALIAS
     const updateNames = updateFields?.map((f) => f.name) ?? null
@@ -164,13 +166,15 @@ export class BaseModel {
     const conn = await connections.get(using)
     const d = conn.dialect
     const pkField = meta.pk
-    const pkVal = (this as any)[pkField.attname]
-    const pkSet = pkVal !== null && pkVal !== undefined
-    const forceInsert = opts.forceInsert || (state.adding && pkSet && pkField.hasDefault())
+    const composite = meta.isCompositePk
+    const pkVal = this.pk
+    const pkSet = isPkSet(this)
+    // A composite key has no default of its own, so it never forces an INSERT (Django).
+    const forceInsert = opts.forceInsert || (!composite && state.adding && pkSet && pkField.hasDefault())
     let created = false
     let updated = false
     if (pkSet && !forceInsert) {
-      const fields = (updateFields ?? meta.concreteFields).filter((f) => !f.primaryKey)
+      const fields = (updateFields ?? meta.concreteFields).filter((f) => !meta.isPkField(f))
       if (fields.length) {
         const sets = fields.map((f) => {
           const v = f.preSave(this, false)
@@ -184,9 +188,7 @@ export class BaseModel {
           .append(' SET ')
           .append(Sql.join(sets))
           .append(' WHERE ')
-          .append(ident(pkField.column))
-          .append(' = ')
-          .append(pkField.dbParam(pkVal, d))
+          .append(pkMatch(meta, pkVal, d))
         const { sql, params } = q.render(d)
         const res = await conn.execute(sql, params)
         updated = (res.rowsAffected ?? 0) > 0
@@ -194,9 +196,7 @@ export class BaseModel {
         const q = new Sql(['SELECT 1 AS "x" FROM '])
           .append(ident(meta.dbTable))
           .append(' WHERE ')
-          .append(ident(pkField.column))
-          .append(' = ')
-          .append(pkField.dbParam(pkVal, d))
+          .append(pkMatch(meta, pkVal, d))
         const { sql, params } = q.render(d)
         updated = (await conn.execute(sql, params)).rows.length > 0
       }
@@ -222,11 +222,14 @@ export class BaseModel {
       if (cols.length)
         q.append(' (').append(Sql.join(cols)).append(') VALUES (').append(Sql.join(vals)).append(')')
       else q.append(' DEFAULT VALUES')
-      q.append(' RETURNING ').append(ident(pkField.column))
+      // Composite keys have no generated member (members can't be AutoFields): nothing to read back.
+      if (!composite) q.append(' RETURNING ').append(ident(pkField.column))
       const { sql, params } = q.render(d)
       const res = await conn.execute(sql, params)
       const row = res.rows[0]
-      if (row && row[pkField.column] !== undefined)
+      if (composite) {
+        // nothing to read back
+      } else if (row && row[pkField.column] !== undefined)
         (this as any)[pkField.attname] = pkField.fromDb(row[pkField.column], d)
       else if (!pkSet && res.lastInsertId !== undefined)
         (this as any)[pkField.attname] = pkField.fromDb(res.lastInsertId, d)
@@ -243,7 +246,7 @@ export class BaseModel {
     opts: { using?: string; keepParents?: boolean } = {},
   ): Promise<[number, Record<string, number>]> {
     const meta = (this.constructor as ModelClass)._meta
-    if (this.pk === null || this.pk === undefined) {
+    if (!isPkSet(this)) {
       throw new TypeError(
         `${meta.objectName} object can't be deleted because its ${meta.pk.attname} attribute is set to null.`,
       )
@@ -308,6 +311,8 @@ export class BaseModel {
     const checks: string[][] = []
     for (const f of meta.concreteFields)
       if (f.unique && !(f.isAutoField && (this as any)[f.attname] == null)) checks.push([f.name])
+    // The members of a composite primary key are unique together (Django checks the `pk` itself).
+    if (meta.pk instanceof CompositePrimaryKey) checks.push(meta.pkFields.map((f) => f.name))
     for (const ut of meta.uniqueTogether) checks.push(ut)
     for (const c of meta.constraints) if (c.type === 'unique' && !c.condition) checks.push(c.fields)
     for (const names of checks) {
@@ -326,7 +331,7 @@ export class BaseModel {
       }
       if (skip) continue
       let qs = cls._defaultManager.getQueryset().filter(lookup)
-      if (!this._state.adding && this.pk !== null && this.pk !== undefined) qs = qs.exclude({ pk: this.pk })
+      if (!this._state.adding && isPkSet(this)) qs = qs.exclude({ pk: this.pk })
       if (await qs.exists()) {
         const modelName = capfirst(meta.verboseName)
         if (fields.length === 1) {
@@ -427,11 +432,13 @@ export class BaseModel {
     if (!(other instanceof BaseModel)) return false
     if ((other.constructor as ModelClass)._meta.label !== (this.constructor as ModelClass)._meta.label)
       return false
-    return this.pk !== null && this.pk !== undefined && this.pk === other.pk
+    return isPkSet(this) && pkEquals(this.pk, other.pk)
   }
 
   toString(): string {
-    return `${(this.constructor as ModelClass)._meta.objectName} object (${String(this.pk)})`
+    const pk = this.pk
+    const shown = Array.isArray(pk) ? `(${pk.map((v) => String(v)).join(', ')})` : String(pk)
+    return `${(this.constructor as ModelClass)._meta.objectName} object (${shown})`
   }
 }
 
@@ -479,13 +486,30 @@ function hasSetter(obj: object, key: string): boolean {
   return false
 }
 
-// pk accessor
+// pk accessor (a composite primary key reads and writes its member fields as an array)
 Object.defineProperty(BaseModel.prototype, 'pk', {
   get(this: BaseModel) {
-    return (this as any)[(this.constructor as ModelClass)._meta.pk.attname]
+    const pk = (this.constructor as ModelClass)._meta.pk
+    if (pk instanceof CompositePrimaryKey) return pk.fields.map((f) => (this as any)[f.attname])
+    return (this as any)[pk.attname]
   },
   set(this: BaseModel, v: unknown) {
-    ;(this as any)[(this.constructor as ModelClass)._meta.pk.attname] = v
+    const pk = (this.constructor as ModelClass)._meta.pk
+    if (pk instanceof CompositePrimaryKey) {
+      const members = pk.fields
+      if (v === null || v === undefined) {
+        for (const f of members) (this as any)[f.attname] = null
+        return
+      }
+      if (!Array.isArray(v)) throw new TypeError(`'${pk.name}' must be a list or a tuple.`)
+      if (v.length !== members.length)
+        throw new TypeError(`'${pk.name}' must have ${members.length} elements.`)
+      members.forEach((f, i) => {
+        ;(this as any)[f.attname] = v[i]
+      })
+      return
+    }
+    ;(this as any)[pk.attname] = v
   },
   configurable: true,
 })
@@ -556,10 +580,12 @@ function prepareModel(cls: ModelClass): Options {
   }
   const entries = Object.entries(defs)
   for (const [name, def] of entries) {
-    if (name === 'pk')
+    if (name === 'pk' && !(def instanceof CompositePrimaryKey))
       throw new ImproperlyConfigured(
         `'pk' is a reserved word that cannot be used as a field name (${opts.objectName}).`,
       )
+    if (def instanceof CompositePrimaryKey && name !== 'pk')
+      throw new ImproperlyConfigured(`'CompositePrimaryKey' must be named 'pk' (${opts.objectName}.${name}).`)
     const f = def.clone()
     f.contributeToClass(cls, name)
     opts.addField(f)

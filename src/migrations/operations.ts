@@ -623,6 +623,15 @@ export class RenameField extends Operation {
         c.type === 'unique' ? { ...c, fields: ren(c.fields) } : c,
       )
     if (Array.isArray(ms.options.ordering)) ms.options.ordering = ren(ms.options.ordering as string[])
+    // Members of a composite primary key (listed by name, or by attname for a ForeignKey).
+    const renamed = ms.fields.get(this.newName)
+    const isFk = renamed?.type === 'ForeignKey' || renamed?.type === 'OneToOneField'
+    for (const spec of ms.fields.values()) {
+      if (spec.type !== 'CompositePrimaryKey' || !Array.isArray(spec.options.fieldNames)) continue
+      spec.options.fieldNames = (spec.options.fieldNames as string[]).map((n) =>
+        n === this.oldName ? this.newName : isFk && n === `${this.oldName}Id` ? `${this.newName}Id` : n,
+      )
+    }
     // toField / throughFields references from other models.
     const label = ms.label.toLowerCase()
     for (const other of state.models.values()) {

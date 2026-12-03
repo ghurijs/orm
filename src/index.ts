@@ -3,6 +3,7 @@
 // postgres.js is imported dynamically).
 import './models/relations'
 import './drizzle'
+import './checks'
 
 export { BaseConnection, captureQueries, onQuery, type QueryEvent } from './db/base'
 export {

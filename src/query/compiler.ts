@@ -1,11 +1,13 @@
 import type { DatabaseFeatures } from '../db/types'
 import { FieldError, NotSupportedError } from '../errors'
 import type { Field } from '../fields/base'
+import { CompositePrimaryKey } from '../fields/composite'
 import { ForeignKey, ManyToManyField, RelatedObject } from '../fields/related'
 import { DateField, IntegerField } from '../fields/scalar'
 import type { BaseModel, ModelClass } from '../models/types'
 import { LOOKUP_SEP } from '../utils'
 import { type Aggregate, type CompileScope, Expression, OrderBy, QNode } from './expressions'
+import { pkColumnsSql } from './pk'
 import { type Dialect, ident, Sql, sql } from './sql'
 
 // ---- query state --------------------------------------------------------------------------------
@@ -133,6 +135,8 @@ export const LOOKUPS = new Set([
   'regex',
   'iregex',
 ])
+const COMPOSITE_LOOKUPS = new Set(['exact', 'in', 'gt', 'gte', 'lt', 'lte', 'isnull'])
+
 export const TRANSFORMS = new Set([
   'date',
   'year',
@@ -242,6 +246,12 @@ export class Scope implements CompileScope {
 
   col(entry: PathEntry, column: string): Sql {
     return entry.alias === null ? ident(column) : ident(entry.alias, column)
+  }
+
+  /** The column(s) of a field: one, or every member of a composite primary key. */
+  fieldCols(entry: PathEntry, field: Field<any, any>): Sql[] {
+    if (field instanceof CompositePrimaryKey) return field.fields.map((f) => this.col(entry, f.column))
+    return [this.col(entry, field.column)]
   }
 
   // ---- joins ------------------------------------------------------------------------------------
@@ -442,6 +452,10 @@ export class Scope implements CompileScope {
       return r.expr.compile(this)
     }
     if (r.kind !== 'column' || r.rest.length) throw new FieldError(`Cannot resolve expression '${name}'.`)
+    if (r.field instanceof CompositePrimaryKey)
+      throw new FieldError(
+        `The composite primary key '${name}' of ${r.entry.model._meta.objectName} can't be used in an expression.`,
+      )
     return this.col(r.entry, r.field.column)
   }
 
@@ -506,7 +520,7 @@ export class Scope implements CompileScope {
       const r2 = sub.resolvePath(parts, { allowMulti: true })
       if (r2.kind !== 'column' || r2.rest.length)
         throw new FieldError(`Cannot aggregate over '${agg.source}'.`)
-      const inner = sub.col(r2.entry, r2.field.column)
+      const inner = sub.col(r2.entry, compositeAggregateField(agg, r2.field).column)
       const where = [hop.correlate]
       if (agg.filter) where.push(sub.compileQ(agg.filter))
       const body = new Sql([`${fn}(${distinct}`]).append(inner).append(')')
@@ -517,7 +531,7 @@ export class Scope implements CompileScope {
       return out
     }
     if (r.rest.length) throw new FieldError(`Cannot aggregate over '${agg.source}'.`)
-    const inner = this.col(r.entry, r.field.column)
+    const inner = this.col(r.entry, compositeAggregateField(agg, r.field).column)
     return this.wrapAggregate(fn, distinct, inner, agg.filter ? this.compileQ(agg.filter) : undefined)
   }
 
@@ -617,6 +631,8 @@ export class Scope implements CompileScope {
       const lhs = r.expr.compile(this)
       return this.compileLookup(lhs, r.expr.outputField(this), r.rest, value, key)
     }
+    if (r.field instanceof CompositePrimaryKey)
+      return this.compileCompositeLookup(r.entry, r.field, r.rest, value, key)
     const lhs = this.col(r.entry, r.field.column)
     return this.compileLookup(lhs, r.field, r.rest, value, key)
   }
@@ -635,6 +651,106 @@ export class Scope implements CompileScope {
   }
 
   // ---- lookups ----------------------------------------------------------------------------------
+
+  /**
+   * Lookups on a composite primary key (Django's tuple lookups): `exact`, `in`, `gt`/`gte`/`lt`/`lte` and
+   * `isnull`. Values are arrays (`[1, 'A755H']`) or model instances. Comparisons are expanded to per-column
+   * conditions; `in` against a QuerySet uses a row value (`("a", "b") IN (SELECT …)`).
+   */
+  private compileCompositeLookup(
+    entry: PathEntry,
+    field: CompositePrimaryKey,
+    rest: string[],
+    value: unknown,
+    key: string,
+  ): Sql {
+    const lookup = rest.length ? rest[rest.length - 1] : 'exact'
+    if (rest.length > 1 || !COMPOSITE_LOOKUPS.has(lookup))
+      throw new FieldError(
+        `Unsupported lookup '${rest.join(LOOKUP_SEP)}' for CompositePrimaryKey in '${key}'.`,
+      )
+    const members = field.fields
+    const cols = members.map((f) => this.col(entry, f.column))
+    const tuple = (v: unknown, what: string): unknown[] => {
+      const t = isModelInstance(v) ? (v.pk as unknown) : v
+      if (!Array.isArray(t)) throw new TypeError(`${what} must be a tuple or a list`)
+      if (t.length !== members.length) throw new TypeError(`${what} must have ${members.length} elements`)
+      return t
+    }
+    const rhs = (v: unknown, i: number): Sql =>
+      this.compileValue(v, v instanceof Expression ? undefined : members[i])
+    const cmp = (i: number, op: string, v: unknown): Sql => {
+      if (v === null || v === undefined) return cols[i].wrap('', op === '=' ? ' IS NULL' : ' IS NOT NULL')
+      return new Sql().append(cols[i]).append(` ${op} `).append(rhs(v, i))
+    }
+    const equal = (t: unknown[], upTo = t.length): Sql[] => t.slice(0, upTo).map((v, i) => cmp(i, '=', v))
+    const and = (parts: Sql[]): Sql =>
+      parts.length === 1 ? parts[0] : Sql.join(parts, ' AND ').wrap('(', ')')
+    const or = (parts: Sql[]): Sql => (parts.length === 1 ? parts[0] : Sql.join(parts, ' OR ').wrap('(', ')'))
+    const what = `'${lookup}' lookup of '${field.name}'`
+    switch (lookup) {
+      case 'exact': {
+        if (value === null || value === undefined) return or(cols.map((c) => c.wrap('', ' IS NULL')))
+        if (isQuerySetLike(value))
+          return new Sql()
+            .append(Sql.join(cols).wrap('(', ')'))
+            .append(' IN (')
+            .append(compileSubquery(value.state, this.compiler))
+            .append(')')
+        return and(equal(tuple(value, what)))
+      }
+      case 'isnull':
+        return value
+          ? or(cols.map((c) => c.wrap('', ' IS NULL')))
+          : and(cols.map((c) => c.wrap('', ' IS NOT NULL')))
+      case 'gt':
+      case 'gte':
+      case 'lt':
+      case 'lte': {
+        const t = tuple(value, what)
+        const op = lookup.startsWith('g') ? '>' : '<'
+        // (a, b) > (x, y)  ⇔  a > x OR (a = x AND b > y); the `e` variants also accept full equality.
+        const branches = t.map((v, i) => and([...equal(t, i), cmp(i, op, v)]))
+        if (lookup.endsWith('e')) branches.push(and(equal(t)))
+        return or(branches)
+      }
+      case 'in': {
+        if (isQuerySetLike(value)) {
+          return new Sql()
+            .append(Sql.join(cols).wrap('(', ')'))
+            .append(' IN (')
+            .append(compileSubquery(value.state, this.compiler))
+            .append(')')
+        }
+        if (value === null || value === undefined || typeof (value as any)[Symbol.iterator] !== 'function')
+          throw new TypeError(`${what} must be a collection of tuples or lists`)
+        const items = [...(value as Iterable<unknown>)].map((v) =>
+          tuple(v, `${what} must be a collection of tuples or lists; each element`),
+        )
+        if (items.length === 0) return Sql.raw('1 = 0')
+        const max = this.compiler.features?.maxQueryParams ?? 999
+        const plain = items.every((t) => t.every((v) => !(v instanceof Expression)))
+        if (this.dialect !== 'postgresql' && plain && items.length * members.length > Math.min(50, max / 2)) {
+          // One JSON parameter instead of n × k (D1 allows 100 bound parameters per statement).
+          const raw = items.map((t) =>
+            t.map((v, i) =>
+              v === null || v === undefined
+                ? null
+                : members[i].toDb(members[i].getPrepValue(v), this.dialect),
+            ),
+          )
+          const extract = members.map((_, i) => `json_extract(value, '$[${i}]')`).join(', ')
+          return new Sql()
+            .append(Sql.join(cols).wrap('(', ')'))
+            .append(` IN (SELECT ${extract} FROM json_each(`)
+            .append(Sql.param(JSON.stringify(raw)))
+            .append('))')
+        }
+        return or(items.map((t) => and(equal(t))))
+      }
+    }
+    throw new FieldError(`Unsupported lookup '${lookup}'.`)
+  }
 
   private applyTransform(
     name: string,
@@ -871,7 +987,8 @@ export interface ModelPlan {
 export interface ValuesPlan {
   kind: 'values'
   mode: ValuesSpec['kind']
-  columns: Array<{ key: string; alias: string; convert: (v: unknown) => unknown }>
+  /** `aliases`: several select columns read as one value (a composite primary key's tuple). */
+  columns: Array<{ key: string; alias: string; aliases?: string[]; convert: (v: unknown) => unknown }>
 }
 
 export interface CompiledSelect {
@@ -893,8 +1010,8 @@ function resolveLoadedFields(state: QueryState): { load: Field<any, any>[]; defe
   )
   const load =
     state.loadFields.mode === 'only'
-      ? all.filter((f) => f.primaryKey || names.has(f.name))
-      : all.filter((f) => f.primaryKey || !names.has(f.name))
+      ? all.filter((f) => meta.isPkField(f) || names.has(f.name))
+      : all.filter((f) => meta.isPkField(f) || !names.has(f.name))
   const loaded = new Set(load.map((f) => f.name))
   return { load, deferred: all.filter((f) => !loaded.has(f.name)).map((f) => f.attname) }
 }
@@ -954,17 +1071,16 @@ export function compileSelect(
 
   if (opts.singleColumn) {
     const r = scope.resolvePath(opts.singleColumn.split(LOOKUP_SEP), { allowMulti: true })
-    let s: Sql
-    if (r.kind === 'annotation') s = r.expr.compile(scope)
-    else if (r.kind === 'column') s = scope.col(r.entry, r.field.column)
+    // A composite primary key selects every member (a row value for `("a", "b") IN (SELECT a, b …)`).
+    if (r.kind === 'annotation') select.push(r.expr.compile(scope))
+    else if (r.kind === 'column') select.push(...scope.fieldCols(r.entry, r.field))
     else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
-    select.push(s)
     plan = { kind: 'values', mode: 'flat', columns: [] }
     if (grouping) {
       // values('x').annotate(...) used as subquery
       for (const f of state.groupBy ?? []) {
         const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(scope.col(rr.entry, rr.field.column))
+        if (rr.kind === 'column') groupByExprs.push(...scope.fieldCols(rr.entry, rr.field))
       }
     }
   } else if (state.values) {
@@ -999,6 +1115,28 @@ export function compileSelect(
         continue
       }
       if (r.kind !== 'column') throw new FieldError(`Cannot select '${name}'.`)
+      if (r.field instanceof CompositePrimaryKey) {
+        // values('pk') → the tuple of member values
+        if (r.rest.length) throw new FieldError(`Cannot resolve keyword '${r.rest[0]}' in values('${name}').`)
+        const members = r.field.fields
+        const aliases = members.map((f) => {
+          const a = nextColAlias('v')
+          const colSql = scope.col(r.entry, f.column)
+          select.push(new Sql().append(colSql).append(` AS ${ident(a).chunks[0]}`))
+          groupByExprs.push(colSql)
+          return a
+        })
+        columns.push({
+          key: name,
+          alias: aliases[0],
+          aliases,
+          convert: (vs) =>
+            (vs as unknown[]).map((v, i) =>
+              v === null || v === undefined ? null : members[i].fromDb(v, compiler.dialect),
+            ),
+        })
+        continue
+      }
       if (r.rest.length) {
         // transforms in values (e.g. 'createdAt__year')
         const lhs = scope.col(r.entry, r.field.column)
@@ -1035,7 +1173,7 @@ export function compileSelect(
       for (const f of state.groupBy.length ? state.groupBy : meta.concreteFields.map((x) => x.attname)) {
         if (annotationNames.has(f)) continue
         const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(scope.col(rr.entry, rr.field.column))
+        if (rr.kind === 'column') groupByExprs.push(...scope.fieldCols(rr.entry, rr.field))
       }
     }
   } else {
@@ -1090,7 +1228,8 @@ export function compileSelect(
             groupByExprs.push(colSql)
             return { field, alias }
           })
-          const pkAlias = relFields.find((x) => x.field.primaryKey)!.alias
+          const pkField = target._meta.pkFields[0]
+          const pkAlias = relFields.find((x) => x.field === pkField)!.alias
           existing = {
             name,
             reverse,
@@ -1190,7 +1329,10 @@ function compileOrderItem(scope: Scope, o: string | OrderBy, plan: ModelPlan | V
   if (r.kind !== 'column' || r.rest.length)
     throw new FieldError(`Cannot resolve keyword '${name}' into field for ordering.`)
   const nullable = r.field.null || r.entry !== scope.rootEntry
-  return scope.col(r.entry, r.field.column).wrap('', dir + pgNulls(scope, desc, nullable))
+  // order_by('pk') on a composite primary key orders by each member.
+  return Sql.join(
+    scope.fieldCols(r.entry, r.field).map((c) => c.wrap('', dir + pgNulls(scope, desc, nullable))),
+  )
 }
 
 /** SELECT used as a value subquery (`pk__in: qs`, `exact: qs`). */
@@ -1289,7 +1431,7 @@ export function compileUpdate(state: QueryState, compiler: Compiler, values: Rec
   }
   const out = new Sql(['UPDATE ']).append(ident(meta.dbTable)).append(' SET ').append(Sql.join(assignments))
   const pks = compilePkSubquery(state, compiler)
-  if (pks) out.append(' WHERE ').append(ident(meta.pk.column)).append(' IN (').append(pks).append(')')
+  if (pks) out.append(' WHERE ').append(pkColumnsSql(meta)).append(' IN (').append(pks).append(')')
   return out
 }
 
@@ -1356,9 +1498,33 @@ export function readModelRow(
 
 export function readValuesRow(plan: ValuesPlan, row: Record<string, unknown>): unknown {
   const cols = plan.columns
-  if (plan.mode === 'flat') return cols[0].convert(row[cols[0].alias])
-  if (plan.mode === 'list') return cols.map((c) => c.convert(row[c.alias]))
+  const read = (c: ValuesPlan['columns'][number]) =>
+    c.aliases ? c.convert(c.aliases.map((a) => row[a])) : c.convert(row[c.alias])
+  if (plan.mode === 'flat') return read(cols[0])
+  if (plan.mode === 'list') return cols.map(read)
   const out: Record<string, unknown> = {}
-  for (const c of cols) out[c.key] = c.convert(row[c.alias])
+  for (const c of cols) out[c.key] = read(c)
   return out
+}
+
+const AGGREGATE_NAMES: Record<string, string> = {
+  COUNT: 'Count',
+  SUM: 'Sum',
+  AVG: 'Avg',
+  MIN: 'Min',
+  MAX: 'Max',
+}
+
+/**
+ * The column an aggregate over `field` reads. `Count('pk')` of a composite primary key counts its first member
+ * (never NULL); other aggregates of it raise, as in Django.
+ */
+function compositeAggregateField(agg: Aggregate, field: Field<any, any>): Field<any, any> {
+  if (!(field instanceof CompositePrimaryKey)) return field
+  if (agg.fn === 'COUNT') {
+    if (agg.distinct) throw new TypeError("COUNT(DISTINCT) doesn't support composite primary keys")
+    return field.fields[0]
+  }
+  const name = AGGREGATE_NAMES[agg.fn] ?? agg.fn
+  throw new TypeError(`${name} expression does not support composite primary keys.`)
 }

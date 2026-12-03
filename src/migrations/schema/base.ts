@@ -1,5 +1,6 @@
 import { NotSupportedError } from '../../errors'
 import type { Field } from '../../fields/base'
+import { CompositePrimaryKey } from '../../fields/composite'
 import { ForeignKey, ManyToManyField } from '../../fields/related'
 import type { ConstraintSpec, IndexSpec, ModelClass } from '../../models/types'
 import { type Dialect, literal, quoteName } from '../../query/sql'
@@ -56,6 +57,8 @@ export interface TableDefinition {
   checks: Array<Extract<ConstraintSpec, { type: 'check' }>>
   indexes: IndexSpec[]
   uniques: UniqueSpec[]
+  /** Columns of a composite primary key (`PRIMARY KEY (a, b)`), when the model has one. */
+  pkColumns?: string[]
 }
 
 const MAX_NAME_LENGTH = 63
@@ -199,6 +202,8 @@ export abstract class BaseSchemaEditor {
       const col = this.columnSql(def.model, f)
       if (col) defs.push(col)
     }
+    if (def.pkColumns?.length)
+      defs.push(`PRIMARY KEY (${def.pkColumns.map((c) => this.quoteName(c)).join(', ')})`)
     for (const c of def.checks) defs.push(`CONSTRAINT ${this.quoteName(c.name)} CHECK (${c.check})`)
     return `CREATE TABLE ${this.quoteName(table)} (${defs.join(', ')})`
   }
@@ -215,6 +220,7 @@ export abstract class BaseSchemaEditor {
       ),
       indexes: this.modelIndexes(model),
       uniques: this.modelUniqueConstraints(model),
+      ...(meta.isCompositePk ? { pkColumns: meta.pkFields.map((f) => f.column) } : {}),
     }
   }
 
@@ -406,6 +412,7 @@ export abstract class BaseSchemaEditor {
    * default or `opts.default` (one-off value from makemigrations).
    */
   async addField(model: ModelClass, field: Field<any, any>, opts: BackfillOption = {}): Promise<void> {
+    assertNoCompositePkChange(model, field, 'add')
     if (field instanceof ManyToManyField) {
       if (field.through._meta.autoCreated) await this.createModel(field.through)
       return
@@ -415,6 +422,7 @@ export abstract class BaseSchemaEditor {
 
   /** Remove `field` (bound to the from-state `model`) from the table. */
   async removeField(model: ModelClass, field: Field<any, any>, opts: RemoveFieldOptions = {}): Promise<void> {
+    assertNoCompositePkChange(model, field, 'remove')
     if (field instanceof ManyToManyField) {
       if (field.through._meta.autoCreated) await this.deleteModel(field.through)
       return
@@ -433,6 +441,19 @@ export abstract class BaseSchemaEditor {
     newField: Field<any, any>,
     opts: AlterFieldOptions = {},
   ): Promise<void> {
+    const oldComposite = oldField instanceof CompositePrimaryKey
+    const newComposite = newField instanceof CompositePrimaryKey
+    if (oldComposite || newComposite) {
+      // Only metadata (verboseName, helpText) may change: the key itself is fixed once the table exists.
+      if (
+        oldComposite &&
+        newComposite &&
+        JSON.stringify((oldField as CompositePrimaryKey).columns) ===
+          JSON.stringify((newField as CompositePrimaryKey).columns)
+      )
+        return
+      throw new NotSupportedError(compositePkChangeMessage(model))
+    }
     const oldM2M = oldField instanceof ManyToManyField
     const newM2M = newField instanceof ManyToManyField
     if (oldM2M && newM2M) {
@@ -518,6 +539,29 @@ export abstract class BaseSchemaEditor {
   abstract columnNames(table: string): Promise<string[]>
   /** Name of a unique constraint / unique index on exactly `columns`, or null (collect-only: null). */
   abstract findUniqueName(table: string, columns: string[]): Promise<string | null>
+}
+
+/** Migrating to or from a composite primary key, or changing its fields, isn't supported (as in Django). */
+export function compositePkChangeMessage(model: ModelClass | string): string {
+  const label = typeof model === 'string' ? model : model._meta.label
+  return (
+    `Cannot migrate ${label} to or from a composite primary key, or change the fields of its composite primary key: ` +
+    'the primary key of an existing table cannot be changed. Create a new model (table) and copy the data instead.'
+  )
+}
+
+function assertNoCompositePkChange(
+  model: ModelClass,
+  field: Field<any, any>,
+  action: 'add' | 'remove',
+): void {
+  const meta = model._meta
+  if (field instanceof CompositePrimaryKey || (meta.isCompositePk && meta.pkFields.includes(field)))
+    throw new NotSupportedError(
+      action === 'add'
+        ? compositePkChangeMessage(model)
+        : `Cannot remove field ${meta.objectName}.${field.name}: it is part of the composite primary key. ${compositePkChangeMessage(model)}`,
+    )
 }
 
 /** Does an index / unique / constraint spec mention a field name? */
