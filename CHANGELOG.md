@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.9
 
 - **Composite primary keys** (Django 5.2's `CompositePrimaryKey`): `pk: new CompositePrimaryKey('productId', 'orderId')`
   creates `PRIMARY KEY (a, b)` tables on D1, SQLite and Postgres. `instance.pk` is an array; `_meta.pkFields`,
