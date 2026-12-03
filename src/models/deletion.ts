@@ -11,6 +11,7 @@ import {
   SET_NULL,
 } from '../fields/related'
 import { Compiler, compileDirectWhere, compilePkSubquery } from '../query/compiler'
+import { pkColumnsSql, pkIn, pkKey, pkWidth } from '../query/pk'
 import type { QuerySet } from '../query/queryset'
 import { ident, Sql } from '../query/sql'
 import { postDelete, preDelete } from '../signals'
@@ -42,7 +43,7 @@ function addEdge(map: Map<ModelClass, Set<ModelClass>>, parent: ModelClass, chil
  * behavior is identical on D1, SQLite and PostgreSQL.
  */
 export class Collector {
-  /** model → (pk → instance), in collection order. */
+  /** model → (pk → instance), in collection order (composite keys by their JSON form, see `pkKey`). */
   readonly data = new Map<ModelClass, Map<unknown, BaseModel>>()
   readonly fastDeletes: QuerySet<any>[] = []
   readonly fieldUpdates: FieldUpdate[] = []
@@ -62,7 +63,7 @@ export class Collector {
   ) {}
 
   private isCollected(obj: BaseModel): boolean {
-    return this.data.get(obj.constructor as ModelClass)?.has(obj.pk) ?? false
+    return this.data.get(obj.constructor as ModelClass)?.has(pkKey(obj.pk)) ?? false
   }
 
   private add(objs: BaseModel[]): BaseModel[] {
@@ -74,8 +75,9 @@ export class Collector {
         bucket = new Map()
         this.data.set(model, bucket)
       }
-      if (!bucket.has(o.pk)) {
-        bucket.set(o.pk, o)
+      const key = pkKey(o.pk)
+      if (!bucket.has(key)) {
+        bucket.set(key, o)
         added.push(o)
       }
     }
@@ -242,7 +244,7 @@ export class Collector {
           if (direct) q.append(' AS ').append(ident(direct.alias)).append(' WHERE ').append(direct.where)
           else {
             const sub = compilePkSubquery({ ...qs.state, ordering: [] }, compiler)
-            if (sub) q.append(' WHERE ').append(ident(meta.pk.column)).append(' IN (').append(sub).append(')')
+            if (sub) q.append(' WHERE ').append(pkColumnsSql(meta)).append(' IN (').append(sub).append(')')
           }
           const { sql, params } = q.render(d)
           bump(qs.model, (await conn.execute(sql, params)).rowsAffected ?? 0)
@@ -251,7 +253,7 @@ export class Collector {
           const objs = upd.objs.filter((o) => !deletedFirst(upd, o))
           if (!objs.length) continue
           const meta = upd.model._meta
-          for (const batch of chunk(objs, maxParams - 1)) {
+          for (const batch of chunk(objs, Math.max(1, Math.floor((maxParams - 1) / pkWidth(meta))))) {
             const value =
               upd.value === null || upd.value === undefined
                 ? Sql.raw('NULL')
@@ -263,10 +265,13 @@ export class Collector {
               .append(' = ')
               .append(value)
               .append(' WHERE ')
-              .append(ident(meta.pk.column))
-              .append(' IN (')
-              .append(Sql.join(batch.map((o) => meta.pk.dbParam(o.pk, d))))
-              .append(')')
+              .append(
+                pkIn(
+                  meta,
+                  batch.map((o) => o.pk),
+                  d,
+                ),
+              )
             const { sql, params } = q.render(d)
             await conn.execute(sql, params)
             for (const o of batch) {
@@ -279,14 +284,17 @@ export class Collector {
           const meta = model._meta
           // Later-collected rows (self-referencing children) go first.
           const instances = [...this.data.get(model)!.values()].reverse()
-          for (const batch of chunk(instances, maxParams)) {
+          for (const batch of chunk(instances, Math.max(1, Math.floor(maxParams / pkWidth(meta))))) {
             const q = new Sql(['DELETE FROM '])
               .append(ident(meta.dbTable))
               .append(' WHERE ')
-              .append(ident(meta.pk.column))
-              .append(' IN (')
-              .append(Sql.join(batch.map((o) => meta.pk.dbParam(o.pk, d))))
-              .append(')')
+              .append(
+                pkIn(
+                  meta,
+                  batch.map((o) => o.pk),
+                  d,
+                ),
+              )
             const { sql, params } = q.render(d)
             bump(model, (await conn.execute(sql, params)).rowsAffected ?? 0)
           }

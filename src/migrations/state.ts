@@ -98,6 +98,31 @@ export function flattenFieldSpec(spec: FieldDeconstruction): Record<string, unkn
   return out
 }
 
+/**
+ * Names of the fields that make up a composite primary key in a model's field specs (empty when there is none).
+ * Members may be listed by attname (`productId`); they are mapped back to field names.
+ */
+export function compositePkMembers(
+  fields: Map<string, FieldDeconstruction> | Record<string, FieldDeconstruction | Record<string, unknown>>,
+): Set<string> {
+  const entries: Array<[string, any]> = fields instanceof Map ? [...fields] : Object.entries(fields)
+  const pk = entries.find(([, spec]) => spec?.type === 'CompositePrimaryKey')?.[1]
+  if (!pk) return new Set()
+  const names = ((pk.options?.fieldNames ?? pk.fieldNames) as string[] | undefined) ?? []
+  const all = new Set(entries.map(([n]) => n))
+  return new Set(
+    names.map((n) => (all.has(n) ? n : n.endsWith('Id') && all.has(n.slice(0, -2)) ? n.slice(0, -2) : n)),
+  )
+}
+
+/** The `fieldNames` of a composite primary key spec (null when the model has a single-column key). */
+export function compositePkSpec(ms: { fields: Map<string, FieldDeconstruction> }): string[] | null {
+  for (const spec of ms.fields.values())
+    if (spec.type === 'CompositePrimaryKey')
+      return [...((spec.options.fieldNames as string[] | undefined) ?? [])]
+  return null
+}
+
 /** Stable JSON used to compare specs (sorted keys; relation labels case-insensitive). */
 export function canonicalJson(value: unknown): string {
   const norm = (v: unknown, key?: string): unknown => {

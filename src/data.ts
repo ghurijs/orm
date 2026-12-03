@@ -118,7 +118,11 @@ export async function dumpData(opts: DumpDataOptions = {}): Promise<FixtureObjec
         const pk = obj.pk
         fields[f.name] = (m2mValues.get(f.name)!.get(pk) ?? []).map((v) => serializeFieldValue(f, v))
       }
-      out.push({ model: meta.labelLower, pk: serializeFieldValue(meta.pk, obj.pk), fields })
+      // A composite key is written as the list of its members' serialized values.
+      const pk = meta.isCompositePk
+        ? meta.pkFields.map((f, i) => serializeFieldValue(f, (obj.pk as unknown[])[i]))
+        : serializeFieldValue(meta.pk, obj.pk)
+      out.push({ model: meta.labelLower, pk, fields })
     }
   }
   return out
@@ -176,9 +180,11 @@ function upsertStatement(
     .append(') VALUES (')
     .append(Sql.join(vals))
     .append(')')
-  const updates = values.filter(([f]) => !f.primaryKey)
+  const updates = values.filter(([f]) => !meta.isPkField(f))
   if (hasPk) {
-    q.append(' ON CONFLICT (').append(ident(meta.pk.column)).append(') ')
+    q.append(' ON CONFLICT (')
+      .append(Sql.join(meta.pkFields.map((f) => ident(f.column))))
+      .append(') ')
     if (updates.length)
       q.append('DO UPDATE SET ').append(
         Sql.join(
@@ -222,14 +228,28 @@ export async function loadData(
     for (const obj of grouped.get(model)!) {
       const values: Array<[Field<any, any>, unknown]> = []
       const raw: Record<string, unknown> = {}
-      const hasPk = obj.pk !== undefined && obj.pk !== null
+      const composite = meta.isCompositePk
+      let hasPk = obj.pk !== undefined && obj.pk !== null
       const pk = hasPk ? meta.pk.toPython(obj.pk) : undefined
-      if (hasPk) {
+      // Composite keys: `pk` (a list) sets the members; without it, the members come from `fields`.
+      const pkValues = new Map<Field<any, any>, unknown>()
+      if (hasPk && composite) {
+        meta.pkFields.forEach((f, i) => {
+          pkValues.set(f, (pk as unknown[])[i])
+        })
+      } else if (hasPk) {
         values.push([meta.pk, pk])
         raw[meta.pk.attname] = pk
       }
+      if (composite && !hasPk)
+        hasPk = meta.pkFields.every((f) => f.name in obj.fields || f.attname in obj.fields)
       for (const f of meta.concreteFields) {
         if (f.primaryKey) continue
+        if (pkValues.has(f)) {
+          values.push([f, pkValues.get(f)])
+          raw[f.attname] = pkValues.get(f)
+          continue
+        }
         let v: unknown
         if (f.name in obj.fields) v = obj.fields[f.name]
         else if (f.attname in obj.fields) v = obj.fields[f.attname]
@@ -240,7 +260,7 @@ export async function loadData(
         raw[f.attname] = v
       }
       statements.push(upsertStatement(model, values, dialect, hasPk))
-      if (hasPk) {
+      if (hasPk && !composite) {
         for (const m2m of meta.localManyToMany) {
           if (!(m2m.name in obj.fields)) continue
           const through = m2m.through

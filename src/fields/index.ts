@@ -1,15 +1,23 @@
 import type { Field, FieldOptions } from './base'
+import { CompositePrimaryKey } from './composite'
 import { ForeignKey, ManyToManyField, OneToOneField, SET } from './related'
 import * as scalar from './scalar'
 
 export * from './base'
+export * from './composite'
 export * from './related'
 export * from './scalar'
 
 type FieldCtor = new (...args: any[]) => Field<any, any>
 
 const fieldClasses = new Map<string, FieldCtor>()
-for (const cls of [...Object.values(scalar), ForeignKey, OneToOneField, ManyToManyField]) {
+for (const cls of [
+  ...Object.values(scalar),
+  ForeignKey,
+  OneToOneField,
+  ManyToManyField,
+  CompositePrimaryKey,
+]) {
   if (typeof cls === 'function' && 'internalType' in cls)
     fieldClasses.set((cls as any).internalType, cls as FieldCtor)
 }
@@ -37,6 +45,10 @@ export function fieldFromSpec(
   delete options.validators
   if (options.default && typeof options.default === 'object' && 'callable' in options.default)
     delete options.default
+  if (type === 'CompositePrimaryKey') {
+    const { fieldNames, ...rest } = options
+    return new CompositePrimaryKey(...((fieldNames as string[]) ?? []), rest)
+  }
   if (type === 'ForeignKey' || type === 'OneToOneField' || type === 'ManyToManyField') {
     const { to, onDelete, onDeleteValue, ...rest } = options
     if (type === 'ManyToManyField') return new cls(to, rest as FieldOptions)

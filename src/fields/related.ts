@@ -1,4 +1,5 @@
 import { ValidationError } from '@ghuri/core'
+import { FieldError } from '../errors'
 import type { BaseModel, ModelClass } from '../models/types'
 import type { Dialect } from '../query/sql'
 import { lowerFirst, snakeCase } from '../utils'
@@ -134,6 +135,11 @@ export interface ForeignKeyOptions extends RelatedFieldOptions {
  * Many-to-one relation. The instance gets `${name}Id` (raw value, column `${name}_id`) and an accessor
  * `${name}` that resolves the related object (`await post.author`).
  */
+/** Django's fields.E347 message: relations to a composite primary key aren't supported. */
+export function compositeRelationMessage(objectName: string): string {
+  return `Field defines a relation to the CompositePrimaryKey of model '${objectName}' which is not supported.`
+}
+
 export class ForeignKey<
   M extends ModelClass = ModelClass,
   const O extends ForeignKeyOptions = ForeignKeyOptions,
@@ -167,7 +173,10 @@ export class ForeignKey<
   /** The field on the target model this FK points to (pk unless `toField`). */
   get targetField(): Field<any, any> {
     const meta = this.relatedModel._meta
-    return this.toField ? (meta.getField(this.toField) as Field<any, any>) : meta.pk
+    const target = this.toField ? (meta.getField(this.toField) as Field<any, any>) : meta.pk
+    if (target.internalType === 'CompositePrimaryKey')
+      throw new FieldError(compositeRelationMessage(meta.objectName))
+    return target
   }
 
   override getDefault(): any {

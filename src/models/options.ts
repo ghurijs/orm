@@ -1,6 +1,7 @@
 import { ImproperlyConfigured } from '@ghuri/core'
 import { FieldDoesNotExist } from '../errors'
 import type { Field } from '../fields/base'
+import { CompositePrimaryKey } from '../fields/composite'
 import { ManyToManyField, type RelatedObject } from '../fields/related'
 import { capfirst, humanize } from '../utils'
 import type { Manager } from './manager'
@@ -31,6 +32,7 @@ export class Options {
   /** Concrete forward fields (in order: pk first, then definition order). */
   readonly localFields: Field<any, any>[] = []
   readonly localManyToMany: ManyToManyField[] = []
+  /** The primary key: a concrete field, or a `CompositePrimaryKey` (see `pkFields`). */
   pk!: Field<any, any>
   /** Reverse relations pointing at this model (including hidden ones). */
   readonly _relatedObjects: RelatedObject[] = []
@@ -157,6 +159,27 @@ export class Options {
 
   // ---- fields -----------------------------------------------------------------------------------
 
+  /** Does the model use a `CompositePrimaryKey` (Django's `_meta.is_composite_pk`)? */
+  get isCompositePk(): boolean {
+    return this.pk instanceof CompositePrimaryKey
+  }
+
+  /**
+   * The concrete fields making up the primary key (Django's `_meta.pk_fields`): the members of a composite primary
+   * key, otherwise `[pk]`.
+   */
+  get pkFields(): Field<any, any>[] {
+    const pk = this.pk
+    if (!pk) return []
+    return pk instanceof CompositePrimaryKey ? pk.fields : [pk]
+  }
+
+  /** Is `field` the primary key or one of the members of the composite primary key? */
+  isPkField(field: Field<any, any>): boolean {
+    if (field === this.pk) return true
+    return this.pk instanceof CompositePrimaryKey && this.pkFields.includes(field)
+  }
+
   /** Forward non-M2M fields (Django's `_meta.fields`). */
   get fields(): Field<any, any>[] {
     return this.localFields
@@ -253,13 +276,14 @@ export class Options {
 
   /** Names usable in lookups (for error messages). */
   lookupNames(): string[] {
-    return [
+    const names = [
       ...this.forwardFields.map((f) => f.name),
       ...this.liveRelatedObjects()
         .filter((r) => !r.field.reverseHidden && !r.relatedModel._meta.autoCreated)
         .map((r) => r.name),
       'pk',
-    ].sort()
+    ]
+    return [...new Set(names)].sort()
   }
 
   /** The default manager (Meta.defaultManagerName, else the first one, normally `objects`). */

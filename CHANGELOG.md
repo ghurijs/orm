@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Composite primary keys** (Django 5.2's `CompositePrimaryKey`): `pk: new CompositePrimaryKey('productId', 'orderId')`
+  creates `PRIMARY KEY (a, b)` tables on D1, SQLite and Postgres. `instance.pk` is an array; `_meta.pkFields`,
+  `_meta.isCompositePk` and `_meta.isPkField()` are new. `filter({ pk: [1, 'A755H'] })`, `pk__in` (lists of arrays or
+  a QuerySet), `pk__gt` / `gte` / `lt` / `lte` / `isnull`, `orderBy('pk')`, `values('pk')` and `Count('pk')` work;
+  `save()`, `delete()`, `refreshFromDb()`, `update()`, `bulkCreate()`, `bulkUpdate()`, cascades and fixtures use every
+  key column. `makemigrations` / `CreateModel` serialise the key; changing a table to or from a composite key, or its
+  members, is refused with a clear error, as in Django. New system checks `models.E042`, `fields.E100` and
+  `fields.E347` (relations to a composite-key model are not supported yet; `ForeignObject` does not exist).
+  Existing models are unaffected.
+
 ## 0.1.0-alpha.8
 
 - fix: a plain `delete()` re-checks its filter on Postgres. A delete of a model nothing depends on is one `DELETE`

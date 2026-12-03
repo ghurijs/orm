@@ -1,5 +1,6 @@
 import { atomic } from '../db/connections'
 import type { ForeignKey, ManyToManyField, RelatedObject } from '../fields/related'
+import { pkKey } from '../query/pk'
 import type { QuerySet } from '../query/queryset'
 import { m2mChanged } from '../signals'
 import { isPlainObject } from '../utils'
@@ -174,8 +175,8 @@ export class RelatedManager<T = any> extends Manager<T> {
           .filter({ [this.field.name]: this.value })
           .valuesList('pk', { flat: true })
           .fetch()) as unknown[]
-        const wanted = new Set(list.map((o) => o.pk))
-        const toRemove = current.filter((pk) => !wanted.has(pk))
+        const wanted = new Set(list.map((o) => pkKey(o.pk)))
+        const toRemove = current.filter((pk) => !wanted.has(pkKey(pk)))
         if (toRemove.length) {
           this.assertNullable('set')
           await this.model._baseManager
@@ -184,8 +185,8 @@ export class RelatedManager<T = any> extends Manager<T> {
             .filter({ pk__in: toRemove })
             .update({ [this.field.name]: null })
         }
-        const have = new Set(current)
-        const toAdd = list.filter((o) => o._state.adding || !have.has(o.pk))
+        const have = new Set(current.map(pkKey))
+        const toAdd = list.filter((o) => o._state.adding || !have.has(pkKey(o.pk)))
         if (toAdd.length) await this.add(...(toAdd as any), { bulk: opts.bulk })
       },
       { using: this.db },

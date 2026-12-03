@@ -3,12 +3,14 @@ import {
   bigint as pgBigint,
   customType as pgCustomType,
   integer as pgInteger,
+  primaryKey as pgPrimaryKey,
   smallint as pgSmallint,
   pgTable,
 } from 'drizzle-orm/pg-core'
 import {
   customType as sqliteCustomType,
   integer as sqliteInteger,
+  primaryKey as sqlitePrimaryKey,
   sqliteTable,
 } from 'drizzle-orm/sqlite-core'
 import { type Field, setDrizzleColumnBuilder } from './fields/base'
@@ -73,7 +75,18 @@ export function getTable(model: ModelClass, dialect: Dialect = 'sqlite'): any {
   if (!table) {
     const columns: Record<string, any> = {}
     for (const f of meta.concreteFields) columns[f.attname] = buildDrizzleColumn(f, dialect)
-    table = dialect === 'sqlite' ? sqliteTable(meta.dbTable, columns) : pgTable(meta.dbTable, columns)
+    if (meta.isCompositePk) {
+      // PRIMARY KEY (a, b) as a table-level constraint.
+      const members = meta.pkFields.map((f) => f.attname)
+      table =
+        dialect === 'sqlite'
+          ? sqliteTable(meta.dbTable, columns, (t: any) => [
+              sqlitePrimaryKey({ columns: members.map((m) => t[m]) as any }),
+            ])
+          : pgTable(meta.dbTable, columns, (t: any) => [
+              pgPrimaryKey({ columns: members.map((m) => t[m]) as any }),
+            ])
+    } else table = dialect === 'sqlite' ? sqliteTable(meta.dbTable, columns) : pgTable(meta.dbTable, columns)
     perModel.set(key, table)
   }
   return table
