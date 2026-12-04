@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.10
 
 - **Upserts.** `bulkCreate(objs, { updateConflicts: true, uniqueFields, updateFields })` as in Django 4.1: rows that
   conflict on `uniqueFields` (`'pk'` allowed, including composite keys) update `updateFields` in the same statement,
