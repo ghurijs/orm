@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.11
 
 - **Database defaults that are expressions** (Django 5.0's `db_default`): `dbDefault: Now()`, `Value(…)`,
   `new Func(…)`, `Concat(…)`, `Lower`/`Upper` or `new RawSQL('gen_random_uuid()')`, emitted as `DEFAULT (…)` and
