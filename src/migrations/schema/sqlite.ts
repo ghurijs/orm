@@ -1,6 +1,7 @@
 import type { Field } from '../../fields/base'
 import { ForeignKey } from '../../fields/related'
 import type { ConstraintSpec, ModelClass } from '../../models/types'
+import { Expression } from '../../query/expressions'
 import {
   type AlterFieldOptions,
   type BackfillOption,
@@ -77,6 +78,23 @@ export class SqliteSchemaEditor extends BaseSchemaEditor {
   // ---- fields -------------------------------------------------------------------------------------
 
   protected async addColumn(model: ModelClass, field: Field<any, any>, opts: BackfillOption): Promise<void> {
+    if (field.generated || (field.hasDbDefault() && opts.default === undefined)) {
+      // Existing rows get the column's DEFAULT (or computed value). ALTER TABLE ADD COLUMN takes a constant
+      // DEFAULT, but neither an expression nor a STORED generated column, nor UNIQUE / a foreign key.
+      const constant = field.hasDbDefault() && !(field.dbDefault instanceof Expression)
+      if (constant && !field.unique && !field.primaryKey && !(field instanceof ForeignKey)) {
+        await this.execute(
+          `ALTER TABLE ${this.quoteName(model._meta.dbTable)} ADD COLUMN ${this.columnSql(model, field)}`,
+        )
+        const idx = this.fieldIndex(field)
+        if (idx) await this.execute(this.createIndexSql(model, idx))
+        return
+      }
+      // Rebuild the table, leaving the column out of the copy.
+      const def = this.tableDefinition(model)
+      await this.remakeTable(def, this.identityMapping(def, [field.column]))
+      return
+    }
     const backfill = this.effectiveDefault(field, opts)
     const isFk = field instanceof ForeignKey && field.dbConstraint
     const simple = !field.unique && !field.primaryKey
@@ -175,7 +193,8 @@ export class SqliteSchemaEditor extends BaseSchemaEditor {
     const m = new Map<string, string>()
     const oldCols = old ? new Set(old.fields.map((f) => f.column)) : null
     for (const f of def.fields) {
-      if (exclude.includes(f.column)) continue
+      // Generated columns can't be written: the rebuilt table computes them.
+      if (exclude.includes(f.column) || f.generated) continue
       if (oldCols && !oldCols.has(f.column)) continue
       m.set(f.column, this.quoteName(f.column))
     }
@@ -228,7 +247,8 @@ export class SqliteSchemaEditor extends BaseSchemaEditor {
   }
 
   async columnNames(table: string): Promise<string[]> {
-    const rows = await this.query(`SELECT name FROM pragma_table_info(?)`, [table])
+    // table_xinfo also lists generated columns.
+    const rows = await this.query(`SELECT name FROM pragma_table_xinfo(?)`, [table])
     return rows.map((r) => String(r.name))
   }
 

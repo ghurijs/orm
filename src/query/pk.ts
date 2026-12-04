@@ -1,6 +1,7 @@
 import type { Field } from '../fields/base'
 import type { Options } from '../models/options'
 import type { BaseModel } from '../models/types'
+import { isDatabaseDefault } from './expressions'
 import { type Dialect, ident, Sql } from './sql'
 
 /**
@@ -16,10 +17,10 @@ export function pkParts(meta: Options, value: unknown): unknown[] {
     : [value]
 }
 
-/** Is the primary key of `obj` set (every member non-null)? Django's `_is_pk_set()`. */
+/** Is the primary key of `obj` set (every member non-null, none left to a database default)? Django's `_is_pk_set()`. */
 export function isPkSet(obj: BaseModel): boolean {
   const meta = (obj.constructor as unknown as { _meta: Options })._meta
-  return pkParts(meta, obj.pk).every((v) => v !== null && v !== undefined)
+  return pkParts(meta, obj.pk).every((v) => v !== null && v !== undefined && !isDatabaseDefault(v))
 }
 
 /** A primitive key for Maps / Sets: composite values (arrays) become their JSON form. */

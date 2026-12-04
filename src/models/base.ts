@@ -10,6 +10,8 @@ import { type Field, isEmptyValue } from '../fields/base'
 import { CompositePrimaryKey } from '../fields/composite'
 import { ForeignKey, invalidRelatedError, type ManyToManyField, RelatedField } from '../fields/related'
 import { BigAutoField } from '../fields/scalar'
+import { compileWriteValue } from '../query/compiler'
+import { isDatabaseDefault } from '../query/expressions'
 import { isPkSet, pkEquals, pkMatch } from '../query/pk'
 import { type Dialect, ident, Sql } from '../query/sql'
 import { postSave, preSave } from '../signals'
@@ -153,8 +155,10 @@ export class BaseModel {
       if (opts.updateFields.length === 0) return
       updateFields = opts.updateFields.map((n) => {
         const f = meta.getForwardField(n)
-        if (!f?.concrete)
-          throw new TypeError(`The following fields do not exist in this model or are m2m fields: ${n}`)
+        if (!f?.concrete || f.generated)
+          throw new TypeError(
+            `The following fields do not exist in this model, are m2m fields or are generated fields: ${n}`,
+          )
         return f
       })
     } else if (!state.adding && state.deferred.size) {
@@ -173,15 +177,24 @@ export class BaseModel {
     const forceInsert = opts.forceInsert || (!composite && state.adding && pkSet && pkField.hasDefault())
     let created = false
     let updated = false
+    // Read back what the database computed: generated columns, and database defaults written as DEFAULT.
+    const readBack = (row: Record<string, unknown> | undefined, fields: Field<any, any>[]) => {
+      if (row)
+        for (const f of fields) if (f.column in row) (this as any)[f.attname] = f.fromDb(row[f.column], d)
+    }
     if (pkSet && !forceInsert) {
-      const fields = (updateFields ?? meta.concreteFields).filter((f) => !meta.isPkField(f))
+      const fields = (updateFields ?? meta.concreteFields).filter((f) => !meta.isPkField(f) && !f.generated)
+      // A save() may change the inputs of generated columns: read them back in the same statement.
+      const returning = meta.concreteFields.filter(
+        (f) => f.generated || (fields.includes(f) && isDatabaseDefault((this as any)[f.attname])),
+      )
       if (fields.length) {
         const sets = fields.map((f) => {
           const v = f.preSave(this, false)
           return new Sql()
             .append(ident(f.column))
             .append(' = ')
-            .append(v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d))
+            .append(compileWriteValue(f, v, d))
         })
         const q = new Sql(['UPDATE '])
           .append(ident(meta.dbTable))
@@ -189,9 +202,11 @@ export class BaseModel {
           .append(Sql.join(sets))
           .append(' WHERE ')
           .append(pkMatch(meta, pkVal, d))
+        if (returning.length) q.append(' RETURNING ').append(Sql.join(returning.map((f) => ident(f.column))))
         const { sql, params } = q.render(d)
         const res = await conn.execute(sql, params)
-        updated = (res.rowsAffected ?? 0) > 0
+        updated = returning.length ? res.rows.length > 0 : (res.rowsAffected ?? 0) > 0
+        if (updated) readBack(res.rows[0], returning)
       } else {
         const q = new Sql(['SELECT 1 AS "x" FROM '])
           .append(ident(meta.dbTable))
@@ -210,29 +225,32 @@ export class BaseModel {
     }
     if (!updated) {
       if (opts.forceUpdate) throw new DatabaseError('Cannot force an update in save() with no primary key.')
-      const fields = meta.concreteFields.filter((f) => !(f.isAutoField && !pkSet))
+      const fields = meta.concreteFields.filter((f) => !(f.isAutoField && !pkSet) && !f.generated)
       const cols: Sql[] = []
       const vals: Sql[] = []
+      const returning: Field<any, any>[] = []
       for (const f of fields) {
         const v = f.preSave(this, true)
         cols.push(ident(f.column))
-        vals.push(v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d))
+        vals.push(compileWriteValue(f, v, d))
+        if (isDatabaseDefault(v)) returning.push(f)
       }
+      for (const f of meta.concreteFields) if (f.generated) returning.push(f)
+      // Composite keys have no generated member (members can't be AutoFields): only defaults are read back.
+      if (!composite && !returning.includes(pkField)) returning.unshift(pkField)
       const q = new Sql(['INSERT INTO ']).append(ident(meta.dbTable))
       if (cols.length)
         q.append(' (').append(Sql.join(cols)).append(') VALUES (').append(Sql.join(vals)).append(')')
       else q.append(' DEFAULT VALUES')
-      // Composite keys have no generated member (members can't be AutoFields): nothing to read back.
-      if (!composite) q.append(' RETURNING ').append(ident(pkField.column))
+      if (returning.length) q.append(' RETURNING ').append(Sql.join(returning.map((f) => ident(f.column))))
       const { sql, params } = q.render(d)
       const res = await conn.execute(sql, params)
       const row = res.rows[0]
-      if (composite) {
-        // nothing to read back
-      } else if (row && row[pkField.column] !== undefined)
-        (this as any)[pkField.attname] = pkField.fromDb(row[pkField.column], d)
-      else if (!pkSet && res.lastInsertId !== undefined)
-        (this as any)[pkField.attname] = pkField.fromDb(res.lastInsertId, d)
+      if (row) readBack(row, returning)
+      if (!composite && (row?.[pkField.column] === undefined || row?.[pkField.column] === null)) {
+        if (!pkSet && res.lastInsertId !== undefined)
+          (this as any)[pkField.attname] = pkField.fromDb(res.lastInsertId, d)
+      }
       created = true
     }
     state.adding = false
@@ -289,9 +307,11 @@ export class BaseModel {
     const meta = (this.constructor as ModelClass)._meta
     const errors: Record<string, string[]> = {}
     for (const f of meta.concreteFields) {
-      if (exclude.includes(f.name) || f.isAutoField) continue
+      if (exclude.includes(f.name) || f.isAutoField || f.generated) continue
       if (this._state.deferred.has(f.attname)) continue
       const raw = (this as any)[f.attname]
+      // The database fills it on save (Django skips DatabaseDefault values in full_clean() too).
+      if (isDatabaseDefault(raw)) continue
       if (f.blank && isEmptyValue(raw)) continue
       try {
         ;(this as any)[f.attname] = f.clean(raw, this)
@@ -323,7 +343,13 @@ export class BaseModel {
       let skip = false
       for (const f of fields) {
         const v = (this as any)[f.attname]
-        if (v === null || v === undefined || (v === '' && !f.primaryKey && f.emptyStringsAllowed && f.null)) {
+        // Left to the database (DatabaseDefault): its value isn't known yet, so it can't be checked (as in Django).
+        if (
+          v === null ||
+          v === undefined ||
+          isDatabaseDefault(v) ||
+          (v === '' && !f.primaryKey && f.emptyStringsAllowed && f.null)
+        ) {
           skip = true
           break
         }

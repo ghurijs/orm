@@ -6,7 +6,7 @@ import { ForeignKey, ManyToManyField, RelatedObject } from '../fields/related'
 import { DateField, IntegerField } from '../fields/scalar'
 import type { BaseModel, ModelClass } from '../models/types'
 import { LOOKUP_SEP } from '../utils'
-import { type Aggregate, type CompileScope, Expression, OrderBy, QNode } from './expressions'
+import { type Aggregate, type CompileScope, DatabaseDefault, Expression, OrderBy, QNode } from './expressions'
 import { pkColumnsSql } from './pk'
 import { type Dialect, ident, Sql, sql } from './sql'
 
@@ -1396,10 +1396,35 @@ export function compilePkSubquery(state: QueryState, compiler: Compiler): Sql | 
   }).sql
 }
 
+/**
+ * The database default of `field` as a value in INSERT / UPDATE: `DEFAULT` on Postgres; on SQLite and D1, which
+ * have no DEFAULT keyword there, the `dbDefault` itself (Django does the same). NULL when there is none.
+ */
+export function compileDatabaseDefault(field: Field<any, any>, dialect: Dialect, scope?: Scope): Sql {
+  if (dialect === 'postgresql') return Sql.raw('DEFAULT')
+  const d = field.dbDefault
+  if (d === undefined || d === null) return Sql.raw('NULL')
+  if (d instanceof Expression) {
+    const s = scope ?? Scope.root(new Compiler(dialect), field.model, null)
+    return d.compile(s).wrap('(', ')')
+  }
+  return field.dbParam(d, dialect)
+}
+
+/** A value written by INSERT (or a plain UPDATE): NULL, a parameter, or the database default. */
+export function compileWriteValue(field: Field<any, any>, value: unknown, dialect: Dialect): Sql {
+  if (value === null || value === undefined) return Sql.raw('NULL')
+  if (value instanceof DatabaseDefault) return compileDatabaseDefault(field, dialect)
+  return field.dbParam(value, dialect)
+}
+
 /** `"col" = <value or expression>` for an UPDATE's SET list (also an upsert's DO UPDATE SET). */
 export function compileAssignment(field: Field<any, any>, value: unknown, scope: Scope): Sql {
+  if (field.generated)
+    throw new FieldError(`Cannot update the generated field '${field.name}': the database computes it.`)
   let rhs: Sql
-  if (value instanceof Expression) rhs = value.compile(scope)
+  if (value instanceof DatabaseDefault) rhs = compileDatabaseDefault(field, scope.dialect, scope)
+  else if (value instanceof Expression) rhs = value.compile(scope)
   else {
     const v = isModelInstance(value) && !(field instanceof ForeignKey) ? (value as BaseModel).pk : value
     rhs =

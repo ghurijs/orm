@@ -22,8 +22,27 @@ export interface OrderByOptions {
   nullsLast?: boolean
 }
 
+/**
+ * How an expression is written into a migration file (Django's `deconstruct()`): the constructor's name and
+ * its arguments (nested expressions stay instances). `null` for expressions that can't be serialized.
+ */
+export interface ExpressionDeconstruction {
+  expression: string
+  args: unknown[]
+}
+
 export abstract class Expression {
   abstract compile(scope: CompileScope): Sql
+
+  /** See {@link ExpressionDeconstruction}. Used for `dbDefault` and `GeneratedField` expressions in migrations. */
+  deconstruct(): ExpressionDeconstruction | null {
+    return null
+  }
+
+  /** Does the expression refer to a column (`F()`)? A `dbDefault` can't. */
+  get containsColumnReferences(): boolean {
+    return false
+  }
 
   /** The field describing the expression's result (drives value conversion). */
   outputField(_scope: CompileScope): Field<any, any> | undefined {
@@ -79,6 +98,12 @@ export class FExpression extends Expression {
   override outputField(scope: CompileScope): Field<any, any> | undefined {
     return scope.refField(this.name)
   }
+  override deconstruct(): ExpressionDeconstruction {
+    return { expression: 'F', args: [this.name] }
+  }
+  override get containsColumnReferences(): boolean {
+    return true
+  }
   toString(): string {
     return `F(${this.name})`
   }
@@ -112,6 +137,9 @@ export class ExcludedExpression extends Expression {
   override outputField(scope: CompileScope): Field<any, any> | undefined {
     return this.field(scope)
   }
+  override get containsColumnReferences(): boolean {
+    return true
+  }
   toString(): string {
     return `Excluded(${this.name})`
   }
@@ -135,6 +163,9 @@ export class ValueExpression extends Expression {
   }
   override outputField(): Field<any, any> | undefined {
     return this.field
+  }
+  override deconstruct(): ExpressionDeconstruction {
+    return { expression: 'Value', args: [this.value] }
   }
   override convertValue(value: unknown, scope: CompileScope): unknown {
     if (this.field) return super.convertValue(value, scope)
@@ -173,6 +204,13 @@ export class CombinedExpression extends Expression {
   override get containsAggregate(): boolean {
     return this.lhs.containsAggregate || this.rhs.containsAggregate
   }
+  override get containsColumnReferences(): boolean {
+    return this.lhs.containsColumnReferences || this.rhs.containsColumnReferences
+  }
+  override deconstruct(): ExpressionDeconstruction | null {
+    if (!this.lhs.deconstruct() || !this.rhs.deconstruct()) return null
+    return { expression: 'Combined', args: [this.lhs, this.op, this.rhs] }
+  }
 }
 
 /** Raw SQL with `?` placeholders: `RawSQL('LENGTH("title") > ?', [5])`. Not portable by nature. */
@@ -195,6 +233,9 @@ export class RawSQL extends Expression {
   }
   override outputField(): Field<any, any> | undefined {
     return this.field
+  }
+  override deconstruct(): ExpressionDeconstruction {
+    return { expression: 'RawSQL', args: this.params.length ? [this.text, this.params] : [this.text] }
   }
 }
 
@@ -223,6 +264,13 @@ export class Func extends Expression {
   }
   override get containsAggregate(): boolean {
     return this.args.some((a) => a.containsAggregate)
+  }
+  override get containsColumnReferences(): boolean {
+    return this.args.some((a) => a.containsColumnReferences)
+  }
+  override deconstruct(): ExpressionDeconstruction | null {
+    if (this.args.some((a) => !a.deconstruct())) return null
+    return { expression: 'Func', args: [this.fn, this.args] }
   }
 }
 
@@ -253,12 +301,22 @@ export class ConcatExpression extends Expression {
     })
     return Sql.join(pieces, ' || ').wrap('(', ')')
   }
+  override get containsColumnReferences(): boolean {
+    return this.parts.some((a) => a.containsColumnReferences)
+  }
+  override deconstruct(): ExpressionDeconstruction | null {
+    if (this.parts.some((a) => !a.deconstruct())) return null
+    return { expression: 'Concat', args: this.parts }
+  }
 }
 /** `Concat('firstName', Value(' '), 'lastName')` */
 export const Concat = (...parts: unknown[]): ConcatExpression => new ConcatExpression(parts)
 
 /** Current timestamp (as `Date`). */
 export class NowExpression extends Expression {
+  override deconstruct(): ExpressionDeconstruction {
+    return { expression: 'Now', args: [] }
+  }
   compile(scope: CompileScope): Sql {
     return scope.dialect === 'postgresql'
       ? Sql.raw('CURRENT_TIMESTAMP')
@@ -273,6 +331,27 @@ export class NowExpression extends Expression {
   }
 }
 export const Now = (): NowExpression => new NowExpression()
+
+/**
+ * Django's `DatabaseDefault`: the value of a field with a `dbDefault` (and no `default`) on a new instance. Saving
+ * writes the database default (`DEFAULT` on Postgres, the `dbDefault` itself on SQLite/D1) and reads the stored
+ * value back. Also usable in `update({ field: new DatabaseDefault() })`.
+ */
+export class DatabaseDefault extends Expression {
+  compile(): Sql {
+    throw new FieldError(
+      'DatabaseDefault() can only be the value of a field in save(), bulkCreate() or update().',
+    )
+  }
+  toString(): string {
+    return 'DatabaseDefault()'
+  }
+}
+
+/** Is `v` the database-default placeholder of an unsaved field? */
+export function isDatabaseDefault(v: unknown): v is DatabaseDefault {
+  return v instanceof DatabaseDefault
+}
 
 // ---- aggregates ---------------------------------------------------------------------------------
 

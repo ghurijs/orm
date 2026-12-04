@@ -1,8 +1,11 @@
 import { NotSupportedError } from '../../errors'
 import type { Field } from '../../fields/base'
 import { CompositePrimaryKey } from '../../fields/composite'
+import type { GeneratedField } from '../../fields/generated'
 import { ForeignKey, ManyToManyField } from '../../fields/related'
 import type { ConstraintSpec, IndexSpec, ModelClass } from '../../models/types'
+import { Compiler, Scope } from '../../query/compiler'
+import { Expression } from '../../query/expressions'
 import { type Dialect, literal, quoteName } from '../../query/sql'
 import { shortHash } from '../../utils'
 
@@ -167,7 +170,27 @@ export abstract class BaseSchemaEditor {
 
   defaultSql(field: Field<any, any>): string | null {
     if (field.dbDefault === undefined) return null
+    if (field.dbDefault instanceof Expression)
+      return `DEFAULT (${this.expressionSql(field.model, field.dbDefault)})`
     return `DEFAULT ${literal(field.dbDefault, this.dialect)}`
+  }
+
+  /**
+   * An expression as DDL text (a `dbDefault`, a generated column): column references are unqualified and
+   * parameters are inlined as literals, because DDL takes no bound parameters.
+   */
+  expressionSql(model: ModelClass | undefined, expr: Expression): string {
+    const scope = Scope.root(new Compiler(this.dialect), model as ModelClass, null)
+    scope.noJoins = true
+    return expr.compile(scope).inline(this.dialect)
+  }
+
+  /** `GENERATED ALWAYS AS (…) STORED` / `VIRTUAL` for a GeneratedField. */
+  generatedSql(model: ModelClass, field: GeneratedField): string {
+    if (!field.dbPersist && this.dialect === 'postgresql')
+      throw new NotSupportedError('PostgreSQL does not support non-persisted GeneratedFields.')
+    const kind = field.dbPersist ? 'STORED' : 'VIRTUAL'
+    return `GENERATED ALWAYS AS (${this.expressionSql(model, field.expression)}) ${kind}`
   }
 
   /** `"col" type [NOT NULL] [PRIMARY KEY …] [UNIQUE] [DEFAULT …] [CHECK …] [REFERENCES …]` or null (M2M). */
@@ -175,6 +198,12 @@ export abstract class BaseSchemaEditor {
     const type = this.columnType(field)
     if (!type || !field.concrete) return null
     const parts = [this.quoteName(field.column), type]
+    if (field.generated) {
+      // The database computes the value: no NULL / DEFAULT clauses.
+      parts.push(this.generatedSql(model, field as GeneratedField))
+      if (field.unique) parts.push('UNIQUE')
+      return parts.join(' ')
+    }
     parts.push(field.null && !field.primaryKey ? 'NULL' : 'NOT NULL')
     if (field.primaryKey) {
       parts.push('PRIMARY KEY')
@@ -240,6 +269,7 @@ export abstract class BaseSchemaEditor {
    * "now" for `autoNow`/`autoNowAdd` fields, `''` for blank string fields; otherwise `NO_DEFAULT`.
    */
   effectiveDefault(field: Field<any, any>, explicit?: BackfillOption): unknown {
+    if (field.generated) return NO_DEFAULT
     if (explicit && explicit.default !== undefined) return explicit.default
     if (field.hasDefault()) {
       const d = field.options.default
@@ -465,6 +495,19 @@ export abstract class BaseSchemaEditor {
         `Cannot alter field ${model._meta.objectName}.${newField.name} between a many-to-many and a concrete field; ` +
           'remove the old field and add the new one instead.',
       )
+    }
+    if (oldField.generated || newField.generated) {
+      // Django: a generated column can only be renamed in place; anything else is a remove and an add.
+      const shape = (f: Field<any, any>, m: ModelClass) =>
+        this.columnSql(m, f)?.split(this.quoteName(f.column)).join('?')
+      const oldModel = opts.oldModel ?? oldField.model ?? model
+      if (!oldField.generated || !newField.generated || shape(oldField, oldModel) !== shape(newField, model))
+        throw new NotSupportedError(
+          `Modifying GeneratedFields is not supported - the field ${model._meta.objectName}.${newField.name} must be removed and re-added with the new definition.`,
+        )
+      if (oldField.column !== newField.column)
+        await this.renameColumn(model._meta.dbTable, oldField.column, newField.column)
+      return
     }
     const oldType = this.columnType(oldField)
     const newType = this.columnType(newField)

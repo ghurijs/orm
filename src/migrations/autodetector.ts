@@ -389,7 +389,7 @@ export class MigrationAutodetector {
   private needsDefault(spec: FieldDeconstruction): boolean {
     const o = spec.options
     if (o.null === true || o.default !== undefined || o.dbDefault !== undefined) return false
-    if (spec.type === 'ManyToManyField') return false
+    if (spec.type === 'ManyToManyField' || spec.type === 'GeneratedField') return false
     if (TIME_TYPES.has(spec.type) && (o.autoNow || o.autoNowAdd)) return false
     if (o.primaryKey) return false
     try {
