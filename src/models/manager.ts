@@ -6,6 +6,7 @@ import {
   type CreateData,
   type FilterArg,
   QuerySet,
+  type UpsertOptions,
   type ValuesListOptions,
 } from '../query/queryset'
 import type { BaseModel, ModelClass } from './types'
@@ -105,6 +106,15 @@ export class Manager<T = any> {
   }
   bulkCreate(objs: T[], opts?: BulkCreateOptions): Promise<T[]> {
     return this.getQueryset().bulkCreate(objs, opts)
+  }
+  /** Insert or update one row in a single statement; see `QuerySet.upsert()`. */
+  upsert<K extends string>(
+    row: CreateData<T> | T,
+    opts: UpsertOptions & { returning: K[] },
+  ): Promise<Record<K, any> | null>
+  upsert(row: CreateData<T> | T, opts: UpsertOptions): Promise<T | null>
+  upsert(row: CreateData<T> | T, opts: UpsertOptions): Promise<unknown> {
+    return this.getQueryset().upsert(row, opts as UpsertOptions & { returning: string[] })
   }
   bulkUpdate(objs: T[], fields: string[], opts?: { batchSize?: number }): Promise<number> {
     return this.getQueryset().bulkUpdate(objs, fields, opts)

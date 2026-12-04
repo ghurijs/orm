@@ -1,24 +1,27 @@
 import { atomic, connections, DEFAULT_DB_ALIAS } from '../db/connections'
 import type { Connection } from '../db/types'
 import { FieldError, IntegrityError } from '../errors'
+import type { Field } from '../fields/base'
 import { Collector } from '../models/deletion'
 import type { BaseModel, ModelClass } from '../models/types'
 import { chunk, LOOKUP_SEP } from '../utils'
 import {
   Compiler,
   compileCount,
+  compileOnConflict,
   compileSelect,
   compileUpdate,
   emptyState,
   isSliced,
   type ModelPlan,
+  type OnConflictSpec,
   type QueryState,
   readModelRow,
   readValuesRow,
   Scope,
 } from './compiler'
-import { Aggregate, Expression, type OrderBy, Q, type QNode } from './expressions'
-import { pkIn, pkMatch, pkWidth } from './pk'
+import { Aggregate, Excluded, Expression, type OrderBy, Q, type QNode } from './expressions'
+import { isPkSet, pkIn, pkMatch, pkWidth } from './pk'
 import { Prefetch, prefetchRelatedObjects } from './prefetch'
 import { ident, Sql } from './sql'
 
@@ -34,10 +37,34 @@ export interface ValuesListOptions {
   flat?: boolean
   named?: boolean
 }
+/**
+ * The SET part of an upsert: field names (each set to its incoming value, `Excluded(name)`), or an object of
+ * field → value or expression (`F('n').add(Excluded('n'))`, `Excluded('x')`, `Now()`, a plain value).
+ */
+export type UpsertUpdate = string[] | Record<string, unknown>
 export interface BulkCreateOptions {
   batchSize?: number
   /** `ON CONFLICT DO NOTHING` (primary keys of inserted rows are not set). */
   ignoreConflicts?: boolean
+  /** `ON CONFLICT (uniqueFields) DO UPDATE SET …` (Django 4.1). Needs `uniqueFields` and `updateFields`. */
+  updateConflicts?: boolean
+  /** The conflict target with `updateConflicts`: fields of a primary key or unique constraint (`'pk'` allowed). */
+  uniqueFields?: string[]
+  /**
+   * What to update on a conflict: field names (set to the incoming value, as Django) or, beyond Django, an
+   * object of field → value or expression (`{ n: F('n').add(Excluded('n')) }`).
+   */
+  updateFields?: UpsertUpdate
+}
+export interface UpsertOptions {
+  /** The conflict target: `'pk'` or field names of a primary key or unique constraint. */
+  conflict: 'pk' | string[]
+  /** What to set on the existing row; see {@link UpsertUpdate}. */
+  update: UpsertUpdate
+  /** Only update the existing row when this holds (`Q.not({ lastEventId: Excluded('lastEventId') })`). */
+  where?: QNode | Record<string, unknown>
+  /** Columns to read back (`RETURNING`): field names, or every concrete field when omitted. */
+  returning?: string[]
 }
 
 const MAX_GET_RESULTS = 21
@@ -561,7 +588,145 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     )
   }
 
-  /** Insert many objects with multi-row INSERTs (no signals, like Django). Sets primary keys. */
+  /**
+   * Resolve and check upsert options (Django's `_check_bulk_create_options()` messages). `names` says what the
+   * options are called in the calling method (`uniqueFields`/`updateFields` or `conflict`/`update`).
+   */
+  private onConflictSpec(
+    method: string,
+    names: { unique: string; update: string },
+    conflict: string[] | undefined,
+    update: UpsertUpdate | undefined,
+    where?: QNode | Record<string, unknown>,
+  ): OnConflictSpec {
+    const meta = this.model._meta
+    const entries: Array<[string, unknown]> = Array.isArray(update)
+      ? update.map((n) => [n, Excluded(n)])
+      : Object.entries(update ?? {})
+    if (!entries.length)
+      throw new TypeError(
+        'Fields that will be updated when a row insertion fails on conflicts must be provided.',
+      )
+    if (!conflict?.length) throw new TypeError('Unique fields that can trigger the upsert must be provided.')
+    const updateFields = entries.map(([n, v]): [Field<any, any>, unknown] => {
+      const f = meta.getField(n)
+      if (!(f as Field<any, any>).concrete || (f as any).manyToMany)
+        throw new FieldError(`${method} can only be used with concrete fields in ${names.update}.`)
+      if (meta.isPkField(f as Field<any, any>))
+        throw new FieldError(`${method} cannot be used with primary keys in ${names.update}.`)
+      return [f as Field<any, any>, v]
+    })
+    const target: Field<any, any>[] = []
+    for (const n of conflict) {
+      // 'pk' is allowed and stands for every member of a composite key.
+      const fields = n === 'pk' ? meta.pkFields : [meta.getField(n) as Field<any, any>]
+      for (const f of fields) {
+        if (!f.concrete || (f as any).manyToMany)
+          throw new FieldError(`${method} can only be used with concrete fields in ${names.unique}.`)
+        if (!target.includes(f)) target.push(f)
+      }
+    }
+    return { target, update: updateFields, where: where ? Q(where) : undefined }
+  }
+
+  /**
+   * Insert one row, or update the row it conflicts with, in one statement:
+   * `INSERT … ON CONFLICT (conflict) DO UPDATE SET … [WHERE …] RETURNING …`. Beyond Django (whose
+   * `bulk_create(update_conflicts=True)` can only copy the incoming values): `update` takes expressions, with
+   * `Excluded('field')` for the incoming value and `F('field')` for the existing one, and `where` can skip
+   * the update. Returns the row as stored afterwards (an instance, or an object of the `returning` fields), or
+   * `null` when `where` skipped the update. No signals are sent.
+   *
+   * Only the fields in `update` change on the conflict path, so `autoNow` fields (`updatedAt`) keep their old
+   * value unless listed there, e.g. `updatedAt: Excluded('updatedAt')` (as in Django).
+   *
+   * ```ts
+   * await Usage.objects.upsert(
+   *   { shop, month: 202612, totalUsed: 1, lastEventId: id },
+   *   {
+   *     conflict: ['shop', 'month'],
+   *     update: { totalUsed: F('totalUsed').add(Excluded('totalUsed')), lastEventId: Excluded('lastEventId') },
+   *     where: Q.not({ lastEventId: Excluded('lastEventId') }),
+   *     returning: ['totalUsed'],
+   *   },
+   * )
+   * ```
+   */
+  async upsert<K extends string>(
+    row: CreateData<T> | T,
+    opts: UpsertOptions & { returning: K[] },
+  ): Promise<Record<K, any> | null>
+  async upsert(row: CreateData<T> | T, opts: UpsertOptions): Promise<T | null>
+  async upsert(row: CreateData<T> | T, opts: UpsertOptions): Promise<unknown> {
+    const meta = this.model._meta
+    const Model = this.model as unknown as new (d: unknown) => BaseModel
+    let obj: BaseModel
+    if (_isModelInstance(row)) {
+      if (!(row instanceof (this.model as any)))
+        throw new TypeError(`upsert() expects ${meta.objectName} data or an instance.`)
+      obj = row
+    } else obj = new Model(row)
+    const spec = this.onConflictSpec(
+      'upsert()',
+      { unique: 'conflict', update: 'update' },
+      opts.conflict === 'pk' ? ['pk'] : opts.conflict,
+      opts.update,
+      opts.where,
+    )
+    const returning = opts.returning?.map((n): [string, Field<any, any>[]] => {
+      if (n === 'pk') return [n, meta.pkFields]
+      const f = meta.getField(n) as Field<any, any>
+      if (!f.concrete || (f as any).manyToMany)
+        throw new FieldError(`upsert() can only return concrete fields ('${n}').`)
+      return [n, [f]]
+    })
+    const conn = await this.connection()
+    const d = conn.dialect
+    const pkSet = isPkSet(obj)
+    const fields = meta.concreteFields.filter((f) => !(f.isAutoField && !pkSet))
+    const q = new Sql(['INSERT INTO ']).append(ident(meta.dbTable))
+    q.append(' (')
+      .append(Sql.join(fields.map((f) => ident(f.column))))
+      .append(') VALUES (')
+      .append(
+        Sql.join(
+          fields.map((f) => {
+            const v = f.preSave(obj, true)
+            return v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d)
+          }),
+        ),
+      )
+      .append(')')
+      .append(compileOnConflict(this.model, new Compiler(d, conn.features), spec))
+    const readBack = returning ? [...new Set(returning.flatMap(([, fs]) => fs))] : meta.concreteFields
+    q.append(' RETURNING ').append(Sql.join(readBack.map((f) => ident(f.column))))
+    const { sql, params } = q.render(d)
+    const res = await conn.execute(sql, params)
+    this._resultCache = null
+    const out = res.rows[0]
+    if (!out) return null
+    if (returning) {
+      const result: Record<string, unknown> = {}
+      for (const [n, fs] of returning) {
+        const vals = fs.map((f) => f.fromDb(out[f.column], d))
+        result[n] = n === 'pk' && meta.isCompositePk ? vals : vals[0]
+      }
+      return result
+    }
+    for (const f of meta.concreteFields) (obj as any)[f.attname] = f.fromDb(out[f.column], d)
+    obj._state.adding = false
+    obj._state.db = this.db
+    return obj
+  }
+
+  /**
+   * Insert many objects with multi-row INSERTs (no signals, like Django). Sets primary keys. With
+   * `updateConflicts`, rows that conflict on `uniqueFields` update `updateFields` instead (Django 4.1), in the
+   * same statement; `updateFields` may also be an object of expressions (see `upsert()`). `autoNow` fields only
+   * change on updated rows when they are in `updateFields`. Two objects with the same `uniqueFields` in one batch
+   * fail on Postgres ("ON CONFLICT DO UPDATE command cannot affect row a second time") but both apply, in order,
+   * on SQLite and D1: remove duplicates first.
+   */
   async bulkCreate(objs: T[], opts: BulkCreateOptions = {}): Promise<T[]> {
     if (!objs.length) return objs
     const meta = this.model._meta
@@ -569,11 +734,26 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
       if (!(o instanceof (this.model as any)))
         throw new TypeError(`bulkCreate() expects ${meta.objectName} instances.`)
     }
+    if (opts.ignoreConflicts && opts.updateConflicts)
+      throw new TypeError('ignoreConflicts and updateConflicts are mutually exclusive.')
+    const spec = opts.updateConflicts
+      ? this.onConflictSpec(
+          'bulkCreate()',
+          { unique: 'uniqueFields', update: 'updateFields' },
+          opts.uniqueFields,
+          opts.updateFields,
+        )
+      : null
     const conn = await this.connection()
     const d = conn.dialect
     const pk = meta.pk
     const composite = meta.isCompositePk
     const using = this.db
+    // The DO UPDATE clause is the same for every statement; its parameters count against the limit.
+    const onConflict = spec ? compileOnConflict(this.model, new Compiler(d, conn.features), spec) : null
+    const conflictParams = onConflict ? onConflict.render(d).params.length : 0
+    // Every row of an upsert comes back (inserted or updated), so primary keys can be read back.
+    const readsPk = !opts.ignoreConflicts
     await atomic(
       async () => {
         const tx = await connections.get(using)
@@ -590,7 +770,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
           const fields = meta.concreteFields.filter((f) => includePk || !f.isAutoField)
           const perStatement = Math.max(
             1,
-            Math.floor(tx.features.maxQueryParams / Math.max(1, fields.length)),
+            Math.floor((tx.features.maxQueryParams - conflictParams) / Math.max(1, fields.length)),
           )
           const size = Math.min(perStatement, opts.batchSize ?? perStatement)
           for (const batch of chunk(group, size)) {
@@ -609,17 +789,20 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
                 .append(Sql.join(rows))
             } else q.append(' DEFAULT VALUES')
             if (opts.ignoreConflicts) q.append(' ON CONFLICT DO NOTHING')
+            if (onConflict) q.append(onConflict)
             if (!composite) q.append(' RETURNING ').append(ident(pk.column))
             const { sql, params } = q.render(d)
             const res = await tx.execute(sql, params)
-            if (!includePk && !opts.ignoreConflicts) {
+            // With updateConflicts a row may have become an update of an existing row: its stored key wins,
+            // also over a key the instance already had (a default UUID). Django keeps the instance's key there.
+            if (readsPk && (!includePk || onConflict)) {
               res.rows.forEach((row, i) => {
                 if (batch[i]) (batch[i] as any)[pk.attname] = pk.fromDb(row[pk.column], d)
               })
             }
             for (const o of batch) {
               const st = (o as unknown as BaseModel)._state
-              if (!opts.ignoreConflicts || includePk) {
+              if (readsPk || includePk) {
                 st.adding = false
                 st.db = using
               }

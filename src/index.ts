@@ -59,6 +59,8 @@ export {
   CombinedExpression,
   Concat,
   Count,
+  Excluded,
+  ExcludedExpression,
   Expression,
   F,
   FExpression,
@@ -85,6 +87,8 @@ export {
   type CreateData,
   type FilterArg,
   QuerySet,
+  type UpsertOptions,
+  type UpsertUpdate,
   type ValuesListOptions,
 } from './query/queryset'
 export { getListOr404, getObjectOr404 } from './shortcuts'
