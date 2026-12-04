@@ -11,6 +11,7 @@ import {
   compileOnConflict,
   compileSelect,
   compileUpdate,
+  compileWriteValue,
   emptyState,
   isSliced,
   type ModelPlan,
@@ -20,7 +21,15 @@ import {
   readValuesRow,
   Scope,
 } from './compiler'
-import { Aggregate, Excluded, Expression, type OrderBy, Q, type QNode } from './expressions'
+import {
+  Aggregate,
+  Excluded,
+  Expression,
+  isDatabaseDefault,
+  type OrderBy,
+  Q,
+  type QNode,
+} from './expressions'
 import { isPkSet, pkIn, pkMatch, pkWidth } from './pk'
 import { Prefetch, prefetchRelatedObjects } from './prefetch'
 import { ident, Sql } from './sql'
@@ -612,6 +621,8 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
       const f = meta.getField(n)
       if (!(f as Field<any, any>).concrete || (f as any).manyToMany)
         throw new FieldError(`${method} can only be used with concrete fields in ${names.update}.`)
+      if ((f as Field<any, any>).generated)
+        throw new FieldError(`${method} cannot be used with generated fields in ${names.update}.`)
       if (meta.isPkField(f as Field<any, any>))
         throw new FieldError(`${method} cannot be used with primary keys in ${names.update}.`)
       return [f as Field<any, any>, v]
@@ -683,19 +694,12 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     const conn = await this.connection()
     const d = conn.dialect
     const pkSet = isPkSet(obj)
-    const fields = meta.concreteFields.filter((f) => !(f.isAutoField && !pkSet))
+    const fields = meta.concreteFields.filter((f) => !(f.isAutoField && !pkSet) && !f.generated)
     const q = new Sql(['INSERT INTO ']).append(ident(meta.dbTable))
     q.append(' (')
       .append(Sql.join(fields.map((f) => ident(f.column))))
       .append(') VALUES (')
-      .append(
-        Sql.join(
-          fields.map((f) => {
-            const v = f.preSave(obj, true)
-            return v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d)
-          }),
-        ),
-      )
+      .append(Sql.join(fields.map((f) => compileWriteValue(f, f.preSave(obj, true), d))))
       .append(')')
       .append(compileOnConflict(this.model, new Compiler(d, conn.features), spec))
     const readBack = returning ? [...new Set(returning.flatMap(([, fs]) => fs))] : meta.concreteFields
@@ -760,14 +764,21 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         // Composite keys have no generated member: every row is inserted with its key as given.
         const withPk = composite
           ? objs
-          : objs.filter((o) => (o as any)[pk.attname] !== null && (o as any)[pk.attname] !== undefined)
+          : objs.filter((o) => {
+              const v = (o as any)[pk.attname]
+              return v !== null && v !== undefined && !isDatabaseDefault(v)
+            })
         const withoutPk = objs.filter((o) => !withPk.includes(o))
         for (const [group, includePk] of [
           [withPk, true],
           [withoutPk, false],
         ] as Array<[T[], boolean]>) {
           if (!group.length) continue
-          const fields = meta.concreteFields.filter((f) => includePk || !f.isAutoField)
+          const fields = meta.concreteFields.filter((f) => (includePk || !f.isAutoField) && !f.generated)
+          // Read back the key, generated columns and database defaults (written as DEFAULT).
+          const back = meta.concreteFields.filter(
+            (f) => (f === pk && !composite) || f.generated || f.hasDbDefault(),
+          )
           const perStatement = Math.max(
             1,
             Math.floor((tx.features.maxQueryParams - conflictParams) / Math.max(1, fields.length)),
@@ -775,10 +786,9 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
           const size = Math.min(perStatement, opts.batchSize ?? perStatement)
           for (const batch of chunk(group, size)) {
             const rows = batch.map((o) => {
-              const vals = fields.map((f) => {
-                const v = f.preSave(o as unknown as BaseModel, true)
-                return v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d)
-              })
+              const vals = fields.map((f) =>
+                compileWriteValue(f, f.preSave(o as unknown as BaseModel, true), d),
+              )
               return Sql.join(vals).wrap('(', ')')
             })
             const q = new Sql(['INSERT INTO ']).append(ident(meta.dbTable))
@@ -790,14 +800,20 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
             } else q.append(' DEFAULT VALUES')
             if (opts.ignoreConflicts) q.append(' ON CONFLICT DO NOTHING')
             if (onConflict) q.append(onConflict)
-            if (!composite) q.append(' RETURNING ').append(ident(pk.column))
+            if (back.length) q.append(' RETURNING ').append(Sql.join(back.map((f) => ident(f.column))))
             const { sql, params } = q.render(d)
             const res = await tx.execute(sql, params)
             // With updateConflicts a row may have become an update of an existing row: its stored key wins,
             // also over a key the instance already had (a default UUID). Django keeps the instance's key there.
-            if (readsPk && (!includePk || onConflict)) {
+            // With ignoreConflicts skipped rows return nothing, so rows can't be matched to objects.
+            if (readsPk) {
               res.rows.forEach((row, i) => {
-                if (batch[i]) (batch[i] as any)[pk.attname] = pk.fromDb(row[pk.column], d)
+                const o = batch[i] as any
+                if (!o) return
+                for (const f of back) {
+                  if (f === pk && includePk && !onConflict) continue
+                  o[f.attname] = f.fromDb(row[f.column], d)
+                }
               })
             }
             for (const o of batch) {
@@ -822,6 +838,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     const flds = fields.map((n) => {
       const f = meta.getForwardField(n)
       if (!f?.concrete) throw new FieldError(`bulkUpdate() can only be used with concrete fields ('${n}').`)
+      if (f.generated) throw new FieldError(`bulkUpdate() cannot be used with generated fields ('${n}').`)
       if (meta.isPkField(f)) throw new FieldError('bulkUpdate() cannot be used with primary key fields.')
       return f
     })

@@ -1,5 +1,6 @@
 import { ValidationError } from '@ghuri/core'
 import type { BaseModel, ModelClass } from '../models/types'
+import { DatabaseDefault, Expression } from '../query/expressions'
 import { type Dialect, Sql } from '../query/sql'
 import { capfirst, humanize, snakeCase } from '../utils'
 import { runValidator, type Validator } from '../validators'
@@ -25,7 +26,11 @@ export interface FieldOptions<T = any> {
   verboseName?: string
   validators?: readonly Validator[]
   errorMessages?: Record<string, string>
-  /** Database-level default, emitted in DDL. */
+  /**
+   * Database-level default, emitted in DDL: a plain value or an expression (`Now()`, `Func('gen_random_uuid', [])`,
+   * `RawSQL('…')`, `Value(…)`). A new instance holds `DatabaseDefault` for the field until it is saved; saving
+   * lets the database fill it and reads the value back.
+   */
   dbDefault?: unknown
   /** Include in serialization (dumpdata). Default true. */
   serialize?: boolean
@@ -129,6 +134,8 @@ export abstract class Field<T = unknown, O extends FieldOptions = FieldOptions> 
   oneToMany = false
   /** Has a column in the model's table (false for ManyToManyField). */
   concrete = true
+  /** The database computes the value (GeneratedField): never written by INSERT or UPDATE. */
+  generated = false
   autoCreated = false
   hidden = false
   /** Values that count as empty for `blank` validation. */
@@ -151,6 +158,10 @@ export abstract class Field<T = unknown, O extends FieldOptions = FieldOptions> 
     this.validators = [...(options.validators ?? [])]
     this.errorMessages = { ...DEFAULT_ERRORS, ...(options.errorMessages ?? {}) }
     this.dbDefault = options.dbDefault
+    if (this.dbDefault instanceof Expression) {
+      if (this.dbDefault.containsColumnReferences || this.dbDefault.containsAggregate)
+        throw new TypeError('dbDefault cannot refer to columns or contain aggregates.')
+    }
     this.serialize = options.serialize ?? !this.primaryKey
     this._verboseName = options.verboseName
     this.creationCounter = creationCounter++
@@ -205,11 +216,18 @@ export abstract class Field<T = unknown, O extends FieldOptions = FieldOptions> 
     return this.options.default !== undefined
   }
 
+  /** Has a database default (`dbDefault`)? Django's `has_db_default()`. */
+  hasDbDefault(): boolean {
+    return this.dbDefault !== undefined
+  }
+
   getDefault(): T | null {
     if (this.hasDefault()) {
       const d = this.options.default
       return (typeof d === 'function' ? (d as () => T)() : d) as T | null
     }
+    // Django: the database fills the value (see `DatabaseDefault`).
+    if (this.hasDbDefault()) return new DatabaseDefault() as unknown as T
     if (!this.emptyStringsAllowed || this.null) return null
     return '' as T
   }

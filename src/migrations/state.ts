@@ -4,6 +4,7 @@ import { fieldFromSpec } from '../fields/index'
 import { createModelClass, isAbstractModel } from '../models/base'
 import { isModelClass, ModelRegistry } from '../models/registry'
 import type { ConstraintSpec, IndexSpec, ModelClass, ModelMeta } from '../models/types'
+import { Expression } from '../query/expressions'
 import { shortHash } from '../utils'
 import { defineSwappableOption, isSwappableReference, swappableOptionOf } from './swappable'
 
@@ -128,6 +129,11 @@ export function canonicalJson(value: unknown): string {
   const norm = (v: unknown, key?: string): unknown => {
     if (v instanceof Date) return v.toISOString()
     if (v instanceof Uint8Array) return { __bytes: [...v] }
+    // dbDefault / GeneratedField expressions compare by what they deconstruct to.
+    if (v instanceof Expression) {
+      const d = v.deconstruct()
+      return { __expression: d ? [d.expression, ...d.args.map((x) => norm(x))] : String(v) }
+    }
     if (Array.isArray(v)) return v.map((x) => norm(x))
     if (v && typeof v === 'object') {
       const out: Record<string, unknown> = {}

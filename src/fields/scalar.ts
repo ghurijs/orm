@@ -1,5 +1,6 @@
 import { ValidationError } from '@ghuri/core'
 import type { BaseModel } from '../models/types'
+import { DatabaseDefault } from '../query/expressions'
 import { type Dialect, Sql } from '../query/sql'
 import {
   DecimalValidator,
@@ -619,6 +620,7 @@ export class DateTimeField<const O extends DateFieldOptions<Date | string | numb
   }
   override getDefault(): Date | null {
     const d = super.getDefault() as unknown
+    if (d instanceof DatabaseDefault) return d as unknown as Date
     if (d === '' || d === undefined) return null
     return d === null ? null : this.toPython(d)
   }

@@ -1,10 +1,12 @@
 import type { Field, FieldOptions } from './base'
 import { CompositePrimaryKey } from './composite'
+import { GeneratedField } from './generated'
 import { ForeignKey, ManyToManyField, OneToOneField, SET } from './related'
 import * as scalar from './scalar'
 
 export * from './base'
 export * from './composite'
+export * from './generated'
 export * from './related'
 export * from './scalar'
 
@@ -17,6 +19,7 @@ for (const cls of [
   OneToOneField,
   ManyToManyField,
   CompositePrimaryKey,
+  GeneratedField,
 ]) {
   if (typeof cls === 'function' && 'internalType' in cls)
     fieldClasses.set((cls as any).internalType, cls as FieldCtor)
@@ -45,6 +48,10 @@ export function fieldFromSpec(
   delete options.validators
   if (options.default && typeof options.default === 'object' && 'callable' in options.default)
     delete options.default
+  if (type === 'GeneratedField') {
+    const { outputField, ...rest } = options
+    return new GeneratedField({ ...rest, outputField: fieldFromSpec(outputField) } as any)
+  }
   if (type === 'CompositePrimaryKey') {
     const { fieldNames, ...rest } = options
     return new CompositePrimaryKey(...((fieldNames as string[]) ?? []), rest)

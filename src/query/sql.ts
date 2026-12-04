@@ -72,6 +72,13 @@ export class Sql {
     return { sql: text, params }
   }
 
+  /** SQL text with parameters inlined as literals, for DDL (column defaults, generated columns). */
+  inline(dialect: Dialect): string {
+    let text = ''
+    for (const c of this.chunks) text += typeof c === 'string' ? c : literal(c.value, dialect)
+    return text
+  }
+
   /** Debug representation with parameters inlined (never execute this). */
   toString(): string {
     let text = ''

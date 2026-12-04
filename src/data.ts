@@ -8,6 +8,7 @@ import { PostgresSchemaEditor } from './migrations/schema/postgresql'
 import { isAbstractModel } from './models/base'
 import { isModelClass, modelRegistry } from './models/registry'
 import type { BaseModel, ModelClass } from './models/types'
+import { isDatabaseDefault } from './query/expressions'
 import { type Dialect, ident, quoteName, Sql } from './query/sql'
 import { postMigrate, postSave, preSave } from './signals'
 
@@ -244,7 +245,8 @@ export async function loadData(
       if (composite && !hasPk)
         hasPk = meta.pkFields.every((f) => f.name in obj.fields || f.attname in obj.fields)
       for (const f of meta.concreteFields) {
-        if (f.primaryKey) continue
+        // Generated columns are computed by the database and can't be written.
+        if (f.primaryKey || f.generated) continue
         if (pkValues.has(f)) {
           values.push([f, pkValues.get(f)])
           raw[f.attname] = pkValues.get(f)
@@ -254,6 +256,8 @@ export async function loadData(
         if (f.name in obj.fields) v = obj.fields[f.name]
         else if (f.attname in obj.fields) v = obj.fields[f.attname]
         else v = f.getDefault()
+        // Left out, so the database fills its default (and an update keeps the stored value).
+        if (isDatabaseDefault(v)) continue
         // JSON values are taken as they are (toPython would parse JSON strings).
         if (v !== null && v !== undefined && f.internalType !== 'JSONField') v = f.toPython(v)
         values.push([f, v])

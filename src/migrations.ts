@@ -140,4 +140,5 @@ export {
 } from './migrations/writer'
 export { createModelClass, registerModels } from './models/base'
 export { ModelRegistry, modelRegistry } from './models/registry'
+export { Concat, F, Func, Now, RawSQL, Value } from './query/expressions'
 export { type Dialect, ident, literal, quoteName, Sql, sql } from './query/sql'

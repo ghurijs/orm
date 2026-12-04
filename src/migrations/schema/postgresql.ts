@@ -1,6 +1,7 @@
 import type { Field } from '../../fields/base'
 import { ForeignKey } from '../../fields/related'
 import type { ConstraintSpec, ModelClass } from '../../models/types'
+import { canonicalJson } from '../state'
 import {
   type AlterFieldOptions,
   type BackfillOption,
@@ -232,7 +233,7 @@ export class PostgresSchemaEditor extends BaseSchemaEditor {
       }
     }
     // 4. db default
-    if (JSON.stringify(oldField.dbDefault) !== JSON.stringify(newField.dbDefault)) {
+    if (canonicalJson(oldField.dbDefault) !== canonicalJson(newField.dbDefault)) {
       if (newField.dbDefault === undefined)
         await this.execute(`ALTER TABLE ${table} ALTER COLUMN ${column} DROP DEFAULT`)
       else await this.execute(`ALTER TABLE ${table} ALTER COLUMN ${column} SET ${this.defaultSql(newField)}`)

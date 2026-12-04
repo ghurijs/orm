@@ -1,3 +1,4 @@
+import { Expression } from '../query/expressions'
 import type { Migration } from './migration'
 import { isOperation, type Operation, RunCode } from './operations'
 import { type SwappableInfo, swappableDependencyInfo, swappableOptionOf } from './swappable'
@@ -23,6 +24,7 @@ function key(k: string): string {
  * line; longer ones are expanded with two-space indentation and trailing commas.
  */
 export function serializeValue(value: unknown, indent = '', column = 0, expand = false): string {
+  if (value instanceof Expression) return serializeExpression(value, indent, column)
   if (value === null) return 'null'
   if (value === undefined) return 'undefined'
   switch (typeof value) {
@@ -75,6 +77,38 @@ export function serializeValue(value: unknown, indent = '', column = 0, expand =
     return `{\n${parts.map((p) => `${inner}${p},`).join('\n')}\n${indent}}`
   }
   throw new TypeError(`Cannot serialize ${String(value)} in a migration.`)
+}
+
+/** Expression constructors a migration file imports from `@ghuri/orm/migrations` (collected while writing). */
+export const MIGRATION_EXPRESSIONS = ['Concat', 'F', 'Func', 'Now', 'RawSQL', 'Value'] as const
+let usedExpressions: Set<string> | null = null
+
+/** Expression classes (constructed with `new`); the others are factory functions. */
+const EXPRESSION_CLASSES = new Set(['Func', 'RawSQL'])
+
+const COMBINED_METHODS: Record<string, string> = {
+  '+': 'add',
+  '-': 'sub',
+  '*': 'mul',
+  '/': 'div',
+  '%': 'mod',
+}
+
+/** `F('price').mul(F('quantity'))`, `Now()`, `new Func('gen_random_uuid', [])`, `new RawSQL('…')` */
+function serializeExpression(expr: Expression, indent: string, column: number): string {
+  const d = expr.deconstruct()
+  if (!d)
+    throw new TypeError(
+      `Cannot serialize the expression ${String(expr)} in a migration; use F(), Value(), Now(), Func(), Concat() or RawSQL().`,
+    )
+  const arg = (v: unknown) => serializeValue(v, indent, column)
+  if (d.expression === 'Combined') {
+    const [lhs, op, rhs] = d.args as [Expression, string, Expression]
+    return `${arg(lhs)}.${COMBINED_METHODS[op]}(${arg(rhs)})`
+  }
+  usedExpressions?.add(d.expression)
+  const call = `${d.expression}(${d.args.map(arg).join(', ')})`
+  return EXPRESSION_CLASSES.has(d.expression) ? `new ${call}` : call
 }
 
 function isSwappableInfo(v: unknown): v is SwappableInfo {
@@ -148,6 +182,15 @@ export class MigrationWriter {
   }
 
   asString(): string {
+    usedExpressions = new Set()
+    try {
+      return this.render()
+    } finally {
+      usedExpressions = null
+    }
+  }
+
+  private render(): string {
     const m = this.migration
     const lines: string[] = []
     const header =
@@ -194,6 +237,7 @@ export class MigrationWriter {
     if (m.operations.length > 0) names.push('operations as ops')
     if (source.includes('swappableDependency(')) names.push('swappableDependency')
     if (source.includes('swappableModel(')) names.push('swappableModel')
+    for (const n of MIGRATION_EXPRESSIONS) if (usedExpressions?.has(n)) names.push(n)
     lines.push(`import { ${names.join(', ')} } from '${this.opts.importFrom ?? '@ghuri/orm/migrations'}'`, '')
     lines.push('export default new Migration({', ...body, '})', '')
     return lines.join('\n')
