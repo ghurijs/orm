@@ -1,5 +1,6 @@
+import { FieldError } from '../errors'
 import type { Field } from '../fields/base'
-import { type Dialect, Param, Sql } from './sql'
+import { type Dialect, ident, Param, Sql } from './sql'
 
 /** What expressions need from the compiler (implemented by `Scope` in compiler.ts). */
 export interface CompileScope {
@@ -12,6 +13,8 @@ export interface CompileScope {
   compileQ(q: QNode): Sql
   /** Plain value as a parameter, converted with `field` when given. */
   compileValue(value: unknown, field?: Field<any, any>): Sql
+  /** True while compiling the `DO UPDATE` part of an upsert, where `Excluded()` is valid. */
+  readonly allowExcluded?: boolean
 }
 
 export interface OrderByOptions {
@@ -83,6 +86,40 @@ export class FExpression extends Expression {
 
 export function F(name: string): FExpression {
   return new FExpression(name)
+}
+
+/**
+ * The value a conflicting row would have inserted: `EXCLUDED."col"` in the `ON CONFLICT … DO UPDATE` of
+ * `upsert()` and `bulkCreate({ updateConflicts })`. Only valid there. `F('n').add(Excluded('n'))` increments.
+ */
+export class ExcludedExpression extends Expression {
+  constructor(readonly name: string) {
+    super()
+  }
+  private field(scope: CompileScope): Field<any, any> {
+    const f = this.name.includes('__') ? undefined : scope.refField(this.name)
+    if (!f?.concrete)
+      throw new FieldError(`Cannot resolve Excluded('${this.name}'): it must name a concrete field.`)
+    return f
+  }
+  compile(scope: CompileScope): Sql {
+    if (!scope.allowExcluded)
+      throw new FieldError(
+        "Excluded() can only be used in upsert() and in bulkCreate()'s updateFields (ON CONFLICT DO UPDATE).",
+      )
+    return new Sql(['EXCLUDED.']).append(ident(this.field(scope).column))
+  }
+  override outputField(scope: CompileScope): Field<any, any> | undefined {
+    return this.field(scope)
+  }
+  toString(): string {
+    return `Excluded(${this.name})`
+  }
+}
+
+/** `Excluded('totalUsed')`: the incoming value in an upsert's update (Postgres/SQLite `EXCLUDED.col`). */
+export function Excluded(name: string): ExcludedExpression {
+  return new ExcludedExpression(name)
 }
 
 /** A literal value (parameter). */

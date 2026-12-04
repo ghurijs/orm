@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Upserts.** `bulkCreate(objs, { updateConflicts: true, uniqueFields, updateFields })` as in Django 4.1: rows that
+  conflict on `uniqueFields` (`'pk'` allowed, including composite keys) update `updateFields` in the same statement,
+  and primary keys are set on every instance, inserted or updated (Django 5.0). Beyond Django, `updateFields` may be
+  an object of expressions, and the new `Model.objects.upsert(row, { conflict, update, where?, returning? })` inserts
+  one row or updates the one it conflicts with in a single `INSERT … ON CONFLICT (…) DO UPDATE SET … [WHERE …]
+  RETURNING …` on D1, SQLite and Postgres. `Excluded('field')` (new) is the incoming value and `F('field')` the
+  existing one, so `update: { n: F('n').add(Excluded('n')) }` is a race-free counter; `where` skips the update (for
+  example a replayed event), and the stored row comes back (an instance, an object of the `returning` fields, or
+  `null` when skipped). No signals are sent.
+
 ## 0.1.0-alpha.9
 
 - **Composite primary keys** (Django 5.2's `CompositePrimaryKey`): `pk: new CompositePrimaryKey('productId', 'orderId')`

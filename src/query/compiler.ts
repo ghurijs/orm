@@ -213,6 +213,8 @@ export class Scope implements CompileScope {
   aggregateJoins = false
   /** UPDATE mode: no joins, unqualified columns. */
   noJoins = false
+  /** Upsert `DO UPDATE` mode: `Excluded()` may be compiled. */
+  allowExcluded = false
 
   constructor(
     readonly compiler: Compiler,
@@ -1394,6 +1396,50 @@ export function compilePkSubquery(state: QueryState, compiler: Compiler): Sql | 
   }).sql
 }
 
+/** `"col" = <value or expression>` for an UPDATE's SET list (also an upsert's DO UPDATE SET). */
+export function compileAssignment(field: Field<any, any>, value: unknown, scope: Scope): Sql {
+  let rhs: Sql
+  if (value instanceof Expression) rhs = value.compile(scope)
+  else {
+    const v = isModelInstance(value) && !(field instanceof ForeignKey) ? (value as BaseModel).pk : value
+    rhs =
+      v === null || v === undefined ? Sql.raw('NULL') : field.dbParam(field.getPrepValue(v), scope.dialect)
+  }
+  return new Sql().append(ident(field.column)).append(' = ').append(rhs)
+}
+
+/** What an `ON CONFLICT (…) DO UPDATE SET … WHERE …` clause is made of (fields already resolved). */
+export interface OnConflictSpec {
+  /** The conflict target: the columns of a primary key or unique constraint. */
+  target: Field<any, any>[]
+  /** SET assignments: plain values, expressions, `Excluded()` (the incoming value). */
+  update: Array<[Field<any, any>, unknown]>
+  /** Only update when this holds (otherwise the row is left alone and nothing is returned). */
+  where?: QNode
+}
+
+/**
+ * ` ON CONFLICT ("a", "b") DO UPDATE SET "x" = … WHERE …`, the same text on Postgres, SQLite (3.24+) and D1.
+ * Column references inside SET/WHERE are qualified with the table name: an unqualified one is ambiguous with
+ * `EXCLUDED` on Postgres.
+ */
+export function compileOnConflict(model: ModelClass, compiler: Compiler, spec: OnConflictSpec): Sql {
+  const meta = model._meta
+  const scope = Scope.root(compiler, model, meta.dbTable)
+  scope.noJoins = true
+  scope.allowExcluded = true
+  const out = new Sql([' ON CONFLICT ('])
+    .append(Sql.join(spec.target.map((f) => ident(f.column))))
+    .append(') DO UPDATE SET ')
+    .append(Sql.join(spec.update.map(([f, v]) => compileAssignment(f, v, scope))))
+  if (spec.where) {
+    const cond = scope.compileQ(spec.where)
+    if (cond.containsAggregate) throw new FieldError('Aggregates are not allowed in an upsert condition.')
+    if (!cond.isEmpty) out.append(' WHERE ').append(cond)
+  }
+  return out
+}
+
 /** Compile `UPDATE ... SET ...` for `qs.update(values)`. */
 export function compileUpdate(state: QueryState, compiler: Compiler, values: Record<string, unknown>): Sql {
   const meta = state.model._meta
@@ -1407,16 +1453,7 @@ export function compileUpdate(state: QueryState, compiler: Compiler, values: Rec
       throw new FieldError(
         `Cannot update model field '${name}' (only non-relations and foreign keys permitted).`,
       )
-    let rhs: Sql
-    if (value instanceof Expression) rhs = value.compile(setScope)
-    else {
-      const v = isModelInstance(value) && !(field instanceof ForeignKey) ? (value as BaseModel).pk : value
-      rhs =
-        v === null || v === undefined
-          ? Sql.raw('NULL')
-          : field.dbParam(field.getPrepValue(v), compiler.dialect)
-    }
-    assignments.push(new Sql().append(ident(field.column)).append(' = ').append(rhs))
+    assignments.push(compileAssignment(field, value, setScope))
   }
   const direct = compileDirectWhere(state, compiler)
   if (direct) {
