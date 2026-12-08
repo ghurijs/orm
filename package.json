@@ -58,7 +58,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12"
   },
   "scripts": {
     "build": "tsup",
@@ -72,7 +72,7 @@
   "peerDependencies": {
     "@ghuri/core": "^0.1.0-alpha.0",
     "drizzle-orm": "^0.45.0",
-    "hono": "^4.13.0",
+    "hono": "^5.0.0",
     "better-sqlite3": "^13.1.0",
     "@electric-sql/pglite": "^0.5.16",
     "postgres": "^4.1.0"
@@ -85,7 +85,7 @@
     "@types/node": "^24.0.0",
     "@ghuri/core": "^0.1.0-alpha.0",
     "drizzle-orm": "^0.45.0",
-    "hono": "^4.13.0",
+    "hono": "^5.0.0",
     "better-sqlite3": "^13.1.0",
     "@electric-sql/pglite": "^0.5.16",
     "postgres": "^4.1.0",
