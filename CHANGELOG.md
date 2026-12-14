@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Fix:** `values('createdAt__date').annotate({ n: Count('id') })` (and `__year`, `__month`, …) grouped by the raw column,
+  so each distinct timestamp got its own row. It groups by the transformed value, also when the query is a subquery.
+- `orderBy('createdAt__date')` and the other date transforms work; they raised `FieldError`.
+
 ## 0.1.0-alpha.12
 
 - Hono 5: the `hono` peer and dev dependency is now `^5.0.0`, and `engines.node` is `>=22.12` (Hono 5 needs it). Apps
