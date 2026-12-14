@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.13
 
 - **Fix:** `values('createdAt__date').annotate({ n: Count('id') })` (and `__year`, `__month`, …) grouped by the raw column,
   so each distinct timestamp got its own row. It groups by the transformed value, also when the query is a subquery.
