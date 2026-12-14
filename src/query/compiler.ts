@@ -256,6 +256,29 @@ export class Scope implements CompileScope {
     return [this.col(entry, field.column)]
   }
 
+  /** A column with transforms applied (`createdAt__date`): its SQL and the field that converts its values. */
+  transformedCol(
+    entry: PathEntry,
+    column: Field<any, any>,
+    transforms: string[],
+    name: string,
+  ): { lhs: Sql; field: Field<any, any> } {
+    let lhs = this.col(entry, column.column)
+    let field = column
+    for (const t of transforms) {
+      if (!TRANSFORMS.has(t)) throw new FieldError(`Cannot resolve keyword '${t}' in '${name}'.`)
+      ;({ lhs, field } = this.applyTransform(t, lhs, field))
+    }
+    return { lhs, field }
+  }
+
+  /** The SQL of a resolved name in SELECT, GROUP BY and ORDER BY: its transforms included. */
+  valueCols(entry: PathEntry, field: Field<any, any>, transforms: string[], name: string): Sql[] {
+    return transforms.length
+      ? [this.transformedCol(entry, field, transforms, name).lhs]
+      : this.fieldCols(entry, field)
+  }
+
   // ---- joins ------------------------------------------------------------------------------------
 
   private ensureJoinsAllowed(owner: Scope): void {
@@ -1075,14 +1098,14 @@ export function compileSelect(
     const r = scope.resolvePath(opts.singleColumn.split(LOOKUP_SEP), { allowMulti: true })
     // A composite primary key selects every member (a row value for `("a", "b") IN (SELECT a, b …)`).
     if (r.kind === 'annotation') select.push(r.expr.compile(scope))
-    else if (r.kind === 'column') select.push(...scope.fieldCols(r.entry, r.field))
+    else if (r.kind === 'column') select.push(...scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn))
     else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
     plan = { kind: 'values', mode: 'flat', columns: [] }
     if (grouping) {
       // values('x').annotate(...) used as subquery
       for (const f of state.groupBy ?? []) {
         const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.fieldCols(rr.entry, rr.field))
+        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
       }
     }
   } else if (state.values) {
@@ -1141,16 +1164,9 @@ export function compileSelect(
       }
       if (r.rest.length) {
         // transforms in values (e.g. 'createdAt__year')
-        const lhs = scope.col(r.entry, r.field.column)
-        let out = lhs
-        let f: Field<any, any> = r.field
-        for (const t of r.rest) {
-          if (!TRANSFORMS.has(t)) throw new FieldError(`Cannot resolve keyword '${t}' in values('${name}').`)
-          ;({ lhs: out, field: f } = (scope as any).applyTransform(t, out, f))
-        }
+        const { lhs: out, field: ff } = scope.transformedCol(r.entry, r.field, r.rest, name)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
         groupByExprs.push(out)
-        const ff = f
         columns.push({
           key: name,
           alias,
@@ -1175,7 +1191,7 @@ export function compileSelect(
       for (const f of state.groupBy.length ? state.groupBy : meta.concreteFields.map((x) => x.attname)) {
         if (annotationNames.has(f)) continue
         const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.fieldCols(rr.entry, rr.field))
+        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
       }
     }
   } else {
@@ -1328,12 +1344,14 @@ function compileOrderItem(scope: Scope, o: string | OrderBy, plan: ModelPlan | V
   }
   const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
   if (r.kind === 'annotation') return r.expr.compile(scope).wrap('', dir + pgNulls(scope, desc, true))
-  if (r.kind !== 'column' || r.rest.length)
+  if (r.kind !== 'column' || r.rest.some((t) => !TRANSFORMS.has(t)))
     throw new FieldError(`Cannot resolve keyword '${name}' into field for ordering.`)
   const nullable = r.field.null || r.entry !== scope.rootEntry
   // order_by('pk') on a composite primary key orders by each member.
   return Sql.join(
-    scope.fieldCols(r.entry, r.field).map((c) => c.wrap('', dir + pgNulls(scope, desc, nullable))),
+    scope
+      .valueCols(r.entry, r.field, r.rest, name)
+      .map((c) => c.wrap('', dir + pgNulls(scope, desc, nullable))),
   )
 }
 

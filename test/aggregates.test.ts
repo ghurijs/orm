@@ -170,4 +170,56 @@ describe.each(backends)('aggregates & annotations (%s)', (backend) => {
       .valuesList('slug', { flat: true })
     expect(ordered[0]).toBe('typed-orm')
   })
+
+  it('values() with a transform groups by the transformed value (createdAt__date)', async () => {
+    await blogFixture()
+    const posts = await Post.objects.orderBy('id')
+    const times = [
+      '2026-12-01T10:00:00Z',
+      '2026-12-01T15:30:00Z',
+      '2026-12-02T08:00:00Z',
+      '2027-01-05T08:00:00Z',
+    ]
+    for (const [i, t] of times.entries()) {
+      await Post.objects.filter({ id: posts[i].id }).update({ createdAt: new Date(t) })
+    }
+    const perDay = Post.objects.values('createdAt__date').annotate({ n: Count('id') })
+    expect(await perDay.orderBy('createdAt__date')).toEqual([
+      { createdAt__date: '2026-12-01', n: 2 },
+      { createdAt__date: '2026-12-02', n: 1 },
+      { createdAt__date: '2027-01-05', n: 1 },
+    ])
+    expect(await perDay.orderBy('-n', '-createdAt__date')).toEqual([
+      { createdAt__date: '2026-12-01', n: 2 },
+      { createdAt__date: '2027-01-05', n: 1 },
+      { createdAt__date: '2026-12-02', n: 1 },
+    ])
+    expect(await perDay.count()).toBe(3)
+    expect(await perDay.filter({ n__gt: 1 })).toEqual([{ createdAt__date: '2026-12-01', n: 2 }])
+    const perYear = await Post.objects
+      .values('createdAt__year')
+      .annotate({ n: Count('id') })
+      .orderBy('createdAt__year')
+    expect(perYear).toEqual([
+      { createdAt__year: 2026, n: 3 },
+      { createdAt__year: 2027, n: 1 },
+    ])
+    expect(await Post.objects.orderBy('createdAt__year', '-id').valuesList('id', { flat: true })).toEqual([
+      posts[2].id,
+      posts[1].id,
+      posts[0].id,
+      posts[3].id,
+    ])
+  })
+
+  it('a grouped transform works as a value subquery, and unknown transforms are refused', async () => {
+    await blogFixture()
+    const days = Post.objects.valuesList('publishDate__year', { flat: true })
+    expect(await Post.objects.filter({ publishDate__year__in: days }).count()).toBe(
+      await Post.objects.exclude({ publishDate: null }).count(),
+    )
+    await expect(async () => await Post.objects.orderBy('createdAt__nope')).rejects.toThrow(
+      /Cannot resolve keyword/,
+    )
+  })
 })
