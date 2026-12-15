@@ -1,4 +1,4 @@
-import { Expression } from '../query/expressions'
+import { Expression, QNode } from '../query/expressions'
 import type { Migration } from './migration'
 import { isOperation, type Operation, RunCode } from './operations'
 import { type SwappableInfo, swappableDependencyInfo, swappableOptionOf } from './swappable'
@@ -25,6 +25,7 @@ function key(k: string): string {
  */
 export function serializeValue(value: unknown, indent = '', column = 0, expand = false): string {
   if (value instanceof Expression) return serializeExpression(value, indent, column)
+  if (value instanceof QNode) return serializeQ(value, indent, column)
   if (value === null) return 'null'
   if (value === undefined) return 'undefined'
   switch (typeof value) {
@@ -80,7 +81,7 @@ export function serializeValue(value: unknown, indent = '', column = 0, expand =
 }
 
 /** Expression constructors a migration file imports from `@ghuri/orm/migrations` (collected while writing). */
-export const MIGRATION_EXPRESSIONS = ['Concat', 'F', 'Func', 'Now', 'RawSQL', 'Value'] as const
+export const MIGRATION_EXPRESSIONS = ['Concat', 'F', 'Func', 'Now', 'Q', 'RawSQL', 'Value'] as const
 let usedExpressions: Set<string> | null = null
 
 /** Expression classes (constructed with `new`); the others are factory functions. */
@@ -109,6 +110,28 @@ function serializeExpression(expr: Expression, indent: string, column: number): 
   usedExpressions?.add(d.expression)
   const call = `${d.expression}(${d.args.map(arg).join(', ')})`
   return EXPRESSION_CLASSES.has(d.expression) ? `new ${call}` : call
+}
+
+/** `Q({ isDefault: true })`, `Q.or(Q({ a: 1 }), Q({ b: 2 }))`, `Q({ a: 1 }).not()` */
+function serializeQ(q: QNode, indent: string, column: number): string {
+  usedExpressions?.add('Q')
+  const arg = (v: unknown) => serializeValue(v, indent, column)
+  const keys = q.children.map((c) => (c instanceof QNode ? null : c[0]))
+  let out: string
+  if (
+    q.connector === 'AND' &&
+    keys.length &&
+    keys.every((k) => k !== null) &&
+    new Set(keys).size === keys.length
+  ) {
+    out = `Q(${arg(Object.fromEntries(q.children as Array<[string, unknown]>))})`
+  } else {
+    const parts = q.children.map((c) =>
+      c instanceof QNode ? serializeQ(c, indent, column) : `Q(${arg({ [c[0]]: c[1] })})`,
+    )
+    out = `Q.${q.connector === 'OR' ? 'or' : 'and'}(${parts.join(', ')})`
+  }
+  return q.negated ? `${out}.not()` : out
 }
 
 function isSwappableInfo(v: unknown): v is SwappableInfo {

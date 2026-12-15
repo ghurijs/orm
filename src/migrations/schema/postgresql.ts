@@ -66,7 +66,7 @@ export class PostgresSchemaEditor extends BaseSchemaEditor {
   createUniqueSql(model: ModelClass, u: UniqueSpec, table = model._meta.dbTable): string {
     const cols = this.columnsFor(model, u.fields)
     if (u.condition) {
-      return `CREATE UNIQUE INDEX ${this.quoteName(u.name)} ON ${this.quoteName(table)} (${cols.join(', ')}) WHERE ${u.condition}`
+      return `CREATE UNIQUE INDEX ${this.quoteName(u.name)} ON ${this.quoteName(table)} (${cols.join(', ')}) WHERE ${this.conditionSql(model, u.condition)}`
     }
     return `ALTER TABLE ${this.quoteName(table)} ADD CONSTRAINT ${this.quoteName(u.name)} UNIQUE (${cols.join(', ')})`
   }
@@ -82,7 +82,7 @@ export class PostgresSchemaEditor extends BaseSchemaEditor {
     c: Extract<ConstraintSpec, { type: 'check' }>,
   ): Promise<void> {
     await this.execute(
-      `ALTER TABLE ${this.quoteName(model._meta.dbTable)} ADD CONSTRAINT ${this.quoteName(c.name)} CHECK (${c.check})`,
+      `ALTER TABLE ${this.quoteName(model._meta.dbTable)} ADD CONSTRAINT ${this.quoteName(c.name)} CHECK (${this.conditionSql(model, c.check)})`,
     )
   }
 

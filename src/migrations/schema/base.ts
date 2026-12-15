@@ -5,7 +5,7 @@ import type { GeneratedField } from '../../fields/generated'
 import { ForeignKey, ManyToManyField } from '../../fields/related'
 import type { ConstraintSpec, IndexSpec, ModelClass } from '../../models/types'
 import { Compiler, Scope } from '../../query/compiler'
-import { Expression } from '../../query/expressions'
+import { Expression, type QNode } from '../../query/expressions'
 import { type Dialect, literal, quoteName } from '../../query/sql'
 import { shortHash } from '../../utils'
 
@@ -49,7 +49,7 @@ export interface RemoveFieldOptions {
 export interface UniqueSpec {
   fields: string[]
   name: string
-  condition?: string
+  condition?: string | QNode
 }
 
 /** Everything that makes up a table: used by the SQLite table rebuild. */
@@ -185,6 +185,17 @@ export abstract class BaseSchemaEditor {
     return expr.compile(scope).inline(this.dialect)
   }
 
+  /**
+   * A constraint or index condition as DDL text: a `Q` compiled for this database (unqualified columns, values as
+   * literals), or a string used as it is.
+   */
+  conditionSql(model: ModelClass | undefined, condition: string | QNode): string {
+    if (typeof condition === 'string') return condition
+    const scope = Scope.root(new Compiler(this.dialect), model as ModelClass, null)
+    scope.noJoins = true
+    return scope.compileQ(condition).inline(this.dialect)
+  }
+
   /** `GENERATED ALWAYS AS (…) STORED` / `VIRTUAL` for a GeneratedField. */
   generatedSql(model: ModelClass, field: GeneratedField): string {
     if (!field.dbPersist && this.dialect === 'postgresql')
@@ -233,7 +244,8 @@ export abstract class BaseSchemaEditor {
     }
     if (def.pkColumns?.length)
       defs.push(`PRIMARY KEY (${def.pkColumns.map((c) => this.quoteName(c)).join(', ')})`)
-    for (const c of def.checks) defs.push(`CONSTRAINT ${this.quoteName(c.name)} CHECK (${c.check})`)
+    for (const c of def.checks)
+      defs.push(`CONSTRAINT ${this.quoteName(c.name)} CHECK (${this.conditionSql(def.model, c.check)})`)
     return `CREATE TABLE ${this.quoteName(table)} (${defs.join(', ')})`
   }
 
@@ -304,7 +316,7 @@ export abstract class BaseSchemaEditor {
 
   createIndexSql(model: ModelClass, index: IndexSpec, table = model._meta.dbTable): string {
     const cols = this.columnsFor(model, index.fields)
-    const where = index.condition ? ` WHERE ${index.condition}` : ''
+    const where = index.condition ? ` WHERE ${this.conditionSql(model, index.condition)}` : ''
     return `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${this.quoteName(this.indexName(model, index))} ON ${this.quoteName(table)} (${cols.join(', ')})${where}`
   }
 

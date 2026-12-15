@@ -4,7 +4,7 @@ import { fieldFromSpec } from '../fields/index'
 import { createModelClass, isAbstractModel } from '../models/base'
 import { isModelClass, ModelRegistry } from '../models/registry'
 import type { ConstraintSpec, IndexSpec, ModelClass, ModelMeta } from '../models/types'
-import { Expression } from '../query/expressions'
+import { Expression, QNode } from '../query/expressions'
 import { shortHash } from '../utils'
 import { defineSwappableOption, isSwappableReference, swappableOptionOf } from './swappable'
 
@@ -130,6 +130,8 @@ export function canonicalJson(value: unknown): string {
     if (v instanceof Date) return v.toISOString()
     if (v instanceof Uint8Array) return { __bytes: [...v] }
     if (typeof v === 'bigint') return { __bigint: v.toString() }
+    // Q conditions compare by their filters: Q({ a: 1, b: 2 }) equals Q.and(Q({ a: 1 }), Q({ b: 2 })).
+    if (v instanceof QNode) return { __q: normQ(v) }
     // dbDefault / GeneratedField expressions compare by what they deconstruct to.
     if (v instanceof Expression) {
       const d = v.deconstruct()
@@ -147,6 +149,17 @@ export function canonicalJson(value: unknown): string {
     if (typeof v === 'string' && (key === 'to' || key === 'through')) return v.toLowerCase()
     return v
   }
+  /** `[connector, negated, children]`, a child Q of one filter written as that filter. */
+  const normQ = (q: QNode): unknown => [
+    q.connector,
+    q.negated,
+    q.children.map((c) => {
+      let child = c
+      while (child instanceof QNode && !child.negated && child.children.length === 1)
+        child = child.children[0]
+      return child instanceof QNode ? normQ(child) : [child[0], norm(child[1])]
+    }),
+  ]
   return JSON.stringify(norm(value))
 }
 
@@ -298,11 +311,22 @@ function structuredCloneOptions(o: Record<string, unknown>): Record<string, unkn
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(o)) {
     if (typeof v === 'function') out[k] = v
-    else if (Array.isArray(v)) out[k] = JSON.parse(JSON.stringify(v))
-    else if (v && typeof v === 'object') out[k] = JSON.parse(JSON.stringify(v))
+    else if (v && typeof v === 'object') out[k] = cloneOption(v)
     else out[k] = v
   }
   return out
+}
+
+/** A JSON-like deep copy that keeps `Q` conditions (immutable) as they are. */
+function cloneOption(v: unknown): unknown {
+  if (v instanceof QNode) return v
+  if (Array.isArray(v)) return v.map((x) => (x === undefined ? null : cloneOption(x)))
+  if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+    const out: Record<string, unknown> = {}
+    for (const [k, x] of Object.entries(v)) if (x !== undefined) out[k] = cloneOption(x)
+    return out
+  }
+  return v === undefined ? undefined : JSON.parse(JSON.stringify(v))
 }
 
 export function normalizeUniqueTogether(ut: unknown): string[][] {

@@ -1,5 +1,6 @@
 import type { MultipleObjectsReturned, ObjectDoesNotExist } from '@ghuri/core'
 import type { Field } from '../fields/base'
+import type { QNode } from '../query/expressions'
 import type { Dialect } from '../query/sql'
 import type { BaseModel } from './base'
 import type { Manager } from './manager'
@@ -17,13 +18,21 @@ export interface IndexSpec {
   fields: string[]
   name?: string
   unique?: boolean
-  /** Raw SQL WHERE clause for partial indexes (both dialects support it). */
-  condition?: string
+  /**
+   * Rows the index covers (a partial index): a filter, `Q({ isActive: true })`, written as SQL for each database.
+   * A string is used as raw SQL, as it is.
+   */
+  condition?: string | QNode
 }
 
+/**
+ * `{ type: 'unique', fields, name, condition? }` (Django's `UniqueConstraint`; a `condition` makes it a partial
+ * unique index) or `{ type: 'check', check, name }` (Django's `CheckConstraint`). `condition` and `check` are filters,
+ * `Q({ isDefault: true })`, compiled for each database; strings are raw SQL, used as they are.
+ */
 export type ConstraintSpec =
-  | { type: 'unique'; fields: string[]; name: string; condition?: string }
-  | { type: 'check'; check: string; name: string }
+  | { type: 'unique'; fields: string[]; name: string; condition?: string | QNode }
+  | { type: 'check'; check: string | QNode; name: string }
 
 export interface ModelMeta {
   abstract?: boolean

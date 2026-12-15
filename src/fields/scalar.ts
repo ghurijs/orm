@@ -210,15 +210,20 @@ export class UUIDField<const O extends FieldOptions<string> = {}> extends Field<
     const hex = s.replace(/-/g, '').toLowerCase()
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
   }
+  /** A value that is not a UUID raises `ValidationError` (“x” is not a valid UUID.) on every database, as in Django. */
   override toDb(value: string | null | undefined): unknown {
     if (value === null || value === undefined) return null
-    return UUID_RE.test(String(value)) ? this.toPython(value) : value
+    return this.toPython(value)
   }
   override fromDb(value: unknown): string | null {
     return value === null || value === undefined ? null : String(value)
   }
+  /**
+   * Lookups and saves get the canonical form; a string that is not a UUID (`''`, `'nope'`) raises `ValidationError`
+   * before any SQL runs, as Django does. (SQLite and D1 would just compare it and find nothing, Postgres refuses it.)
+   */
   override getPrepValue(value: unknown): unknown {
-    return typeof value === 'string' && UUID_RE.test(value) ? this.toPython(value) : value
+    return typeof value === 'string' ? this.toPython(value) : value
   }
   protected override baseJsonSchema(): Record<string, unknown> {
     return { type: 'string', format: 'uuid' }

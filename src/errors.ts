@@ -78,5 +78,7 @@ export function wrapDatabaseError(err: unknown, sql?: string): Error {
   ) {
     return new IntegrityError(message, { cause: err, sql })
   }
+  // SQLSTATE class 22 (data exception: value too long, invalid input syntax, out of range…), as Django's DataError.
+  if (/^22[0-9A-Z]{3}$/.test(code)) return new DataError(message, { cause: err, sql })
   return new DatabaseError(message, { cause: err, sql })
 }
