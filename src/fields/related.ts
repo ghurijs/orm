@@ -1,7 +1,7 @@
 import { ValidationError } from '@ghuri/core'
 import { FieldError } from '../errors'
 import type { BaseModel, ModelClass } from '../models/types'
-import type { Dialect } from '../query/sql'
+import { type Dialect, Sql } from '../query/sql'
 import { lowerFirst, snakeCase } from '../utils'
 import { Field, type FieldOptions, type FormHint } from './base'
 
@@ -202,6 +202,12 @@ export class ForeignKey<
     return raw === null || raw === undefined ? null : this.targetField.toDb(raw, dialect)
   }
 
+  /** Saved like the target key (its range and precision checks). */
+  override dbSaveParam(value: unknown, dialect: Dialect): Sql {
+    const raw = this.rawValue(value)
+    return raw === null || raw === undefined ? Sql.raw('NULL') : this.targetField.dbSaveParam(raw, dialect)
+  }
+
   override fromDb(value: unknown, dialect: Dialect): any {
     return value === null || value === undefined ? null : this.targetField.fromDb(value, dialect)
   }
@@ -211,6 +217,9 @@ export class ForeignKey<
     return raw === null || raw === undefined ? raw : this.targetField.getPrepValue(raw)
   }
 
+  override selectSql(column: Sql, dialect: Dialect): Sql {
+    return this.targetField.selectSql(column, dialect)
+  }
   override dbType(dialect: Dialect): string | null {
     return this.targetField.dbType(dialect)
   }

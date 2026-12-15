@@ -1,6 +1,7 @@
 import { ValidationError } from '@ghuri/core'
+import { DataError } from '../errors'
 import type { BaseModel } from '../models/types'
-import { DatabaseDefault } from '../query/expressions'
+import { DatabaseDefault, setFloatFieldFactory } from '../query/expressions'
 import { type Dialect, Sql } from '../query/sql'
 import {
   DecimalValidator,
@@ -21,8 +22,10 @@ import { Field, type FieldOptions, type FormHint } from './base'
 
 // ---- automatic primary keys ---------------------------------------------------------------------
 
-export class AutoField<const O extends FieldOptions<number> = {}> extends Field<number, O> {
+export class AutoField<const O extends FieldOptions<any> = {}, T = number> extends Field<T, O> {
   static override readonly internalType: string = 'AutoField'
+  /** Type-only brand: an auto field is the primary key even without `primaryKey: true` in its options. */
+  declare readonly __auto: true
   constructor(options: O = {} as O) {
     super({ primaryKey: true, ...options } as O)
     this.blank = true
@@ -35,11 +38,11 @@ export class AutoField<const O extends FieldOptions<number> = {}> extends Field<
   override getDefault(): null {
     return null
   }
-  override toPython(value: unknown): number {
-    return toInteger(value, this)
+  override toPython(value: unknown): T {
+    return toInteger(value, this) as T
   }
-  override fromDb(value: unknown): number | null {
-    return value === null || value === undefined ? null : Number(value)
+  override fromDb(value: unknown, _dialect?: Dialect): T | null {
+    return value === null || value === undefined ? null : (Number(value) as T)
   }
   override validate(): void {}
   override formHint(): FormHint {
@@ -49,8 +52,37 @@ export class AutoField<const O extends FieldOptions<number> = {}> extends Field<
     return { type: 'integer' }
   }
 }
-export class BigAutoField<const O extends FieldOptions<number> = {}> extends AutoField<O> {
+export class BigAutoField<const O extends BigIntegerFieldOptions = {}> extends AutoField<O, BigIntValue<O>> {
   static override readonly internalType: string = 'BigAutoField'
+  readonly mode: BigIntMode
+  constructor(options: O = {} as O) {
+    super(options)
+    this.mode = bigIntMode(options)
+  }
+  override toPython(value: unknown): BigIntValue<O> {
+    return bigToPython(this, this.mode, value) as BigIntValue<O>
+  }
+  override toDb(value: unknown): unknown {
+    return bigToDb(this, this.mode, value)
+  }
+  override fromDb(value: unknown): BigIntValue<O> | null {
+    return bigFromDb(this, this.mode, value) as BigIntValue<O> | null
+  }
+  override getPrepValue(value: unknown): unknown {
+    return bigPrepValue(this.mode, value)
+  }
+  override dbSaveParam(value: unknown, dialect: Dialect): Sql {
+    return bigSaveParam(this, this.mode, value, dialect)
+  }
+  override selectSql(column: Sql, dialect: Dialect): Sql {
+    return bigSelectSql(this.mode, column, dialect)
+  }
+  protected override deconstructExtra(): Record<string, unknown> {
+    return this.mode === 'number' ? {} : { mode: this.mode }
+  }
+  protected override baseJsonSchema(): Record<string, unknown> {
+    return this.mode === 'number' ? { type: 'integer' } : BIG_JSON_SCHEMA
+  }
 }
 export class SmallAutoField<const O extends FieldOptions<number> = {}> extends AutoField<O> {
   static override readonly internalType: string = 'SmallAutoField'
@@ -232,6 +264,131 @@ export class GenericIPAddressField<const O extends GenericIPAddressFieldOptions 
 
 // ---- numbers ------------------------------------------------------------------------------------
 
+// ---- big integers -------------------------------------------------------------------------------
+
+/**
+ * How a 64-bit integer field represents values (beyond Django: Python ints are unbounded, JS numbers are exact only
+ * to `Number.MAX_SAFE_INTEGER`):
+ * - `'number'` (default): a JS number. A value outside ±(2^53 − 1) is refused with `DataError`, on read and write,
+ *   instead of being rounded.
+ * - `'bigint'`: a JS `bigint`, exact over the whole 64-bit range.
+ * - `'string'`: a decimal string (`'9007199254740993'`), exact and JSON-safe.
+ */
+export type BigIntMode = 'number' | 'bigint' | 'string'
+
+export interface BigIntegerFieldOptions<T = any> extends FieldOptions<T> {
+  /** See {@link BigIntMode}. */
+  mode?: BigIntMode
+}
+
+/** The value type of a big integer field for its options' `mode`. */
+export type BigIntValue<O> = O extends { mode: 'bigint' }
+  ? bigint
+  : O extends { mode: 'string' }
+    ? string
+    : number
+
+const INT64_MIN = -(2n ** 63n)
+const INT64_MAX = 2n ** 63n - 1n
+const BIG_JSON_SCHEMA = { type: 'string', format: 'int64', pattern: '^-?\\d+$' }
+
+function bigIntMode(options: { mode?: unknown }): BigIntMode {
+  const mode = options.mode ?? 'number'
+  if (mode !== 'number' && mode !== 'bigint' && mode !== 'string')
+    throw new TypeError(`mode must be 'number', 'bigint' or 'string' (got ${String(mode)}).`)
+  return mode
+}
+
+/** The exact integer a value stands for (number, bigint or digit string), or a ValidationError. */
+function toBigInt(value: unknown): bigint {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' && Number.isInteger(value)) return BigInt(value)
+  if (typeof value === 'boolean') return value ? 1n : 0n
+  const m = /^\s*([-+]?\d+)(\.0*)?\s*$/.exec(String(value))
+  if (m) return BigInt(m[1])
+  throw new ValidationError(`“${String(value)}” value must be an integer.`, { code: 'invalid' })
+}
+
+function unsafe(field: Field<any, any>, value: unknown): DataError {
+  return new DataError(
+    `${field} holds ${String(value)}, which is beyond Number.MAX_SAFE_INTEGER; give the field mode: 'bigint' or 'string' to use the full 64-bit range.`,
+  )
+}
+
+function asMode(mode: BigIntMode, n: bigint): number | bigint | string {
+  return mode === 'bigint' ? n : mode === 'string' ? n.toString() : Number(n)
+}
+
+function bigToPython(field: Field<any, any>, mode: BigIntMode, value: unknown): number | bigint | string {
+  if (mode === 'number') return toInteger(value, field)
+  return asMode(mode, toBigInt(value))
+}
+
+function bigFromDb(
+  field: Field<any, any>,
+  mode: BigIntMode,
+  value: unknown,
+): number | bigint | string | null {
+  if (value === null || value === undefined) return null
+  if (mode === 'number') {
+    // Drivers return a number (exact or already rounded), a bigint or a digit string: never round silently.
+    const n = typeof value === 'number' ? value : Number(value)
+    if (!Number.isSafeInteger(n)) throw unsafe(field, value)
+    return n
+  }
+  // Ghuri's own queries read these columns as text. A number this large was rounded by the driver (a drizzle or raw
+  // query on SQLite/D1), and the real value is unknown.
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new DataError(
+      `${field}: the database driver rounded a 64-bit value to ${value}. Select it as text (CAST(${field.column} AS TEXT)) in raw and drizzle queries on SQLite and D1, or use the model's QuerySet.`,
+    )
+  }
+  return asMode(mode, toBigInt(value))
+}
+
+/**
+ * A lookup parameter: the exact value, a number while it is safe and the digit string beyond (drivers round large
+ * numbers). Never refused: out-of-range lookups are decided by the compiler (Django 5's integer overflow lookups).
+ */
+function bigToDb(_field: Field<any, any>, _mode: BigIntMode, value: unknown): unknown {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number' && !Number.isInteger(value)) return value
+  const n = toBigInt(value)
+  return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(n)
+    : n.toString()
+}
+
+/**
+ * A saved value: refused with `DataError` beyond `Number.MAX_SAFE_INTEGER` in `'number'` mode (it was already
+ * rounded) and outside the 64-bit range in every mode (SQLite would store it as a float).
+ */
+function bigSaveParam(field: Field<any, any>, mode: BigIntMode, value: unknown, dialect: Dialect): Sql {
+  if (value === null || value === undefined) return Sql.raw('NULL')
+  if (mode === 'number') {
+    const n = typeof value === 'number' ? value : Number(value)
+    if (!Number.isSafeInteger(n)) throw unsafe(field, value)
+  }
+  const n = toBigInt(value)
+  if (n < INT64_MIN || n > INT64_MAX)
+    throw new DataError(`${field}: ${n} is out of range for a 64-bit integer.`)
+  return field.dbParam(n, dialect)
+}
+
+function bigPrepValue(mode: BigIntMode, value: unknown): unknown {
+  if (value === null || value === undefined || typeof value === 'object') return value
+  try {
+    return mode === 'number' ? toInteger(value) : toBigInt(value)
+  } catch {
+    return value
+  }
+}
+
+/** SQLite and D1 drivers return 64-bit integers as JS numbers (rounded beyond 2^53): read them as text. */
+function bigSelectSql(mode: BigIntMode, column: Sql, dialect: Dialect): Sql {
+  return mode !== 'number' && dialect === 'sqlite' ? column.wrap('CAST(', ' AS TEXT)') : column
+}
+
 function toInteger(value: unknown, _field?: Field<any, any>): number {
   if (typeof value === 'number' && Number.isInteger(value)) return value
   if (typeof value === 'bigint') return Number(value)
@@ -244,7 +401,7 @@ function toInteger(value: unknown, _field?: Field<any, any>): number {
   })
 }
 
-export class IntegerField<const O extends FieldOptions<number> = {}> extends Field<number, O> {
+export class IntegerField<const O extends FieldOptions<any> = {}, T = number> extends Field<T, O> {
   static override readonly internalType: string = 'IntegerField'
   override emptyStringsAllowed = false
   protected range(): [number, number] | null {
@@ -254,15 +411,15 @@ export class IntegerField<const O extends FieldOptions<number> = {}> extends Fie
     const r = this.range()
     return r ? [new MinValueValidator(r[0]), new MaxValueValidator(r[1])] : []
   }
-  override toPython(value: unknown): number {
-    return toInteger(value, this)
+  override toPython(value: unknown): T {
+    return toInteger(value, this) as T
   }
-  override toDb(value: number | null | undefined): unknown {
+  override toDb(value: T | null | undefined, _dialect?: Dialect): unknown {
     if (value === null || value === undefined) return null
     return typeof value === 'number' ? value : Number(value)
   }
-  override fromDb(value: unknown): number | null {
-    return value === null || value === undefined ? null : Number(value)
+  override fromDb(value: unknown, _dialect?: Dialect): T | null {
+    return value === null || value === undefined ? null : (Number(value) as T)
   }
   override getPrepValue(value: unknown): unknown {
     if (value === null || value === undefined || typeof value === 'object') return value
@@ -283,10 +440,58 @@ export class IntegerField<const O extends FieldOptions<number> = {}> extends Fie
   }
 }
 
-export class BigIntegerField<const O extends FieldOptions<number> = {}> extends IntegerField<O> {
+/** A 64-bit integer. `mode` picks the JS representation; see {@link BigIntMode}. */
+export class BigIntegerField<const O extends BigIntegerFieldOptions = {}> extends IntegerField<
+  O,
+  BigIntValue<O>
+> {
   static override readonly internalType: string = 'BigIntegerField'
+  readonly mode: BigIntMode
+  constructor(options: O = {} as O) {
+    super(options)
+    this.mode = bigIntMode(options)
+  }
+  /** The validated range: the safe JS integers in `'number'` mode, the 64-bit range otherwise. */
+  protected bigRange(): [number | bigint, number | bigint] {
+    return this.mode === 'number'
+      ? [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]
+      : [INT64_MIN, INT64_MAX]
+  }
   protected override range(): [number, number] | null {
-    return [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]
+    const [lo, hi] = this.bigRange()
+    return this.mode === 'number' ? [Number(lo), Number(hi)] : null
+  }
+  override get defaultValidators(): Validator[] {
+    const [lo, hi] = this.bigRange()
+    return [new MinValueValidator(lo), new MaxValueValidator(hi)]
+  }
+  override toPython(value: unknown): BigIntValue<O> {
+    return bigToPython(this, this.mode, value) as BigIntValue<O>
+  }
+  override toDb(value: unknown): unknown {
+    return bigToDb(this, this.mode, value)
+  }
+  override fromDb(value: unknown): BigIntValue<O> | null {
+    return bigFromDb(this, this.mode, value) as BigIntValue<O> | null
+  }
+  override getPrepValue(value: unknown): unknown {
+    return bigPrepValue(this.mode, value)
+  }
+  override dbSaveParam(value: unknown, dialect: Dialect): Sql {
+    return bigSaveParam(this, this.mode, value, dialect)
+  }
+  override selectSql(column: Sql, dialect: Dialect): Sql {
+    return bigSelectSql(this.mode, column, dialect)
+  }
+  protected override deconstructExtra(): Record<string, unknown> {
+    return this.mode === 'number' ? {} : { mode: this.mode }
+  }
+  override formHint(): FormHint {
+    if (this.mode === 'number') return super.formHint()
+    return this.withHintCommon({ widget: 'text' })
+  }
+  protected override baseJsonSchema(): Record<string, unknown> {
+    return this.mode === 'number' ? super.baseJsonSchema() : BIG_JSON_SCHEMA
   }
 }
 export class SmallIntegerField<const O extends FieldOptions<number> = {}> extends IntegerField<O> {
@@ -304,10 +509,10 @@ export class PositiveIntegerField<const O extends FieldOptions<number> = {}> ext
     return `"${this.column}" >= 0`
   }
 }
-export class PositiveBigIntegerField<const O extends FieldOptions<number> = {}> extends IntegerField<O> {
+export class PositiveBigIntegerField<const O extends BigIntegerFieldOptions = {}> extends BigIntegerField<O> {
   static override readonly internalType: string = 'PositiveBigIntegerField'
-  protected override range(): [number, number] | null {
-    return [0, Number.MAX_SAFE_INTEGER]
+  protected override bigRange(): [number | bigint, number | bigint] {
+    return this.mode === 'number' ? [0, Number.MAX_SAFE_INTEGER] : [0n, INT64_MAX]
   }
   override dbCheck(): string | null {
     return `"${this.column}" >= 0`
@@ -353,64 +558,155 @@ export class FloatField<const O extends FieldOptions<number> = {}> extends Field
 }
 
 export interface DecimalFieldOptions extends FieldOptions<string | number> {
-  maxDigits?: number
-  decimalPlaces?: number
+  /** Total digits. `null` together with `decimalPlaces: null`: an unbounded `numeric`. Left out: 20. */
+  maxDigits?: number | null
+  /** Digits after the point. `null` together with `maxDigits: null`: an unbounded `numeric`. Left out: 2. */
+  decimalPlaces?: number | null
+}
+
+/** Significant digits SQLite and D1 keep for a decimal (they store it as a 64-bit float; Django assumes 15 too). */
+export const SQLITE_DECIMAL_DIGITS = 15
+
+/** `'1.5e-7'` → `'0.00000015'`: a plain decimal string (no exponent, no `+`). */
+function plainDecimal(input: string): string {
+  const m = /^([-+]?)(\d*)(?:\.(\d*))?(?:[eE]([-+]?\d+))?$/.exec(input.trim())
+  if (!m) return input.trim()
+  const [, sign, i = '', f = '', e] = m
+  let digits = i + f
+  let point = i.length + (e ? Number(e) : 0)
+  if (point <= 0) {
+    digits = '0'.repeat(1 - point) + digits
+    point = 1
+  } else if (point > digits.length) digits = digits.padEnd(point, '0')
+  const whole = digits.slice(0, point).replace(/^0+(?=\d)/, '') || '0'
+  const frac = digits.slice(point)
+  const out = frac ? `${whole}.${frac}` : whole
+  return sign === '-' && /[1-9]/.test(out) ? `-${out}` : out
+}
+
+/** Round a plain decimal string to `places` digits after the point, half away from zero (as Postgres), padded. */
+function roundDecimal(plain: string, places: number): string {
+  const neg = plain.startsWith('-')
+  const [i, f = ''] = plain.replace(/^-/, '').split('.')
+  let digits = (i || '0') + f.padEnd(places, '0').slice(0, places)
+  if (f.length > places && f.charCodeAt(places) >= 53) {
+    // Carry the round-up through the digit string (no floats).
+    const arr = digits.split('')
+    let k = arr.length - 1
+    while (k >= 0) {
+      if (arr[k] === '9') {
+        arr[k] = '0'
+        k--
+      } else {
+        arr[k] = String(Number(arr[k]) + 1)
+        break
+      }
+    }
+    digits = (k < 0 ? '1' : '') + arr.join('')
+  }
+  const whole = digits.slice(0, digits.length - places).replace(/^0+(?=\d)/, '') || '0'
+  const out = places > 0 ? `${whole}.${digits.slice(digits.length - places)}` : whole
+  return neg && /[1-9]/.test(out) ? `-${out}` : out
+}
+
+const DECIMAL_RE = /^[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?$/
+
+/** Significant digits of a plain decimal string (leading and trailing zeros don't count). */
+function significantDigits(plain: string): number {
+  return plain.replace(/[-+.]/g, '').replace(/^0+/, '').replace(/0+$/, '').length
 }
 
 /**
- * Exact decimal, represented as a string in JS (`'12.50'`). PostgreSQL stores `numeric(p, s)`; SQLite/D1
- * use NUMERIC affinity (`decimal(p, s)`), so values beyond 15 significant digits lose precision there.
+ * Exact decimal, represented as a string in JS (`'12.50'`). PostgreSQL stores `numeric(p, s)`, or `numeric` with
+ * no limit when `maxDigits` and `decimalPlaces` are both `null` (Django's `max_digits=None, decimal_places=None`).
+ * SQLite and D1 have no exact decimal type: they keep {@link SQLITE_DECIMAL_DIGITS} significant digits, so a value
+ * with more is refused with `DataError` there instead of being rounded.
  */
 export class DecimalField<const O extends DecimalFieldOptions = {}> extends Field<string, O> {
   static override readonly internalType: string = 'DecimalField'
   override emptyStringsAllowed = false
   readonly maxDigits?: number
   readonly decimalPlaces?: number
+  /** No precision or scale: `numeric` on Postgres. */
+  readonly unbounded: boolean
   constructor(options: O = {} as O) {
     super(options)
-    this.maxDigits = options.maxDigits
-    this.decimalPlaces = options.decimalPlaces
+    const md = options.maxDigits
+    const dp = options.decimalPlaces
+    if ((md === null) !== (dp === null))
+      throw new TypeError(
+        'DecimalField: set both maxDigits and decimalPlaces to null for an unbounded numeric, or give both.',
+      )
+    this.unbounded = md === null
+    this.maxDigits = md ?? undefined
+    this.decimalPlaces = dp ?? undefined
   }
   override get defaultValidators(): Validator[] {
     return [new DecimalValidator(this.maxDigits, this.decimalPlaces)]
   }
-  private format(n: number | string): string {
-    if (typeof n === 'number') {
-      return this.decimalPlaces !== undefined ? n.toFixed(this.decimalPlaces) : String(n)
-    }
-    const s = n.trim()
-    if (this.decimalPlaces === undefined || !/^[-+]?\d*(\.\d*)?$/.test(s)) return s
-    const neg = s.startsWith('-')
-    const [i, f = ''] = s.replace(/^[-+]/, '').split('.')
-    if (f.length > this.decimalPlaces) return Number(s).toFixed(this.decimalPlaces)
-    const frac = f.padEnd(this.decimalPlaces, '0')
-    const out = `${i || '0'}${this.decimalPlaces > 0 ? `.${frac}` : ''}`
-    return neg ? `-${out}` : out
+  /**
+   * The plain decimal string of a value, not rounded: a JS number to its 15 real significant digits (so
+   * `1.1 * 1.1` is `'1.21'`, not `'1.2100000000000002'`), a string normalised (`'007.50'` → `'7.50'`,
+   * `'-0.00'` → `'0.00'`, `'5.'` → `'5'`, `'1e-7'` → `'0.0000001'`). `null` for anything that isn't a finite number.
+   */
+  private canonical(value: unknown): string | null {
+    if (typeof value === 'number')
+      return Number.isFinite(value)
+        ? plainDecimal(String(Number(value.toPrecision(SQLITE_DECIMAL_DIGITS))))
+        : null
+    if (typeof value === 'bigint') return value.toString()
+    const s = String(value).trim()
+    return DECIMAL_RE.test(s) ? plainDecimal(s) : null
+  }
+  private invalid(value: unknown): ValidationError {
+    return new ValidationError(`“${String(value)}” value must be a decimal number.`, { code: 'invalid' })
   }
   override toPython(value: unknown): string {
-    if (typeof value === 'number') {
-      if (!Number.isFinite(value))
-        throw new ValidationError(`“${value}” value must be a decimal number.`, { code: 'invalid' })
-      return this.format(value)
-    }
-    const s = String(value).trim()
-    if (!/^[-+]?(\d+(\.\d*)?|\.\d+)$/.test(s)) {
-      throw new ValidationError(`“${s}” value must be a decimal number.`, { code: 'invalid' })
-    }
-    return s
+    const c = this.canonical(value)
+    if (c === null) throw this.invalid(value)
+    // A JS number is fitted to decimalPlaces (as before); a string is kept as given, for the validator.
+    return typeof value === 'number' && this.decimalPlaces !== undefined
+      ? roundDecimal(c, this.decimalPlaces)
+      : c
   }
+  /** A lookup or plain parameter: exact, never rounded (Django's `get_db_prep_value`). */
   override toDb(value: string | null | undefined): unknown {
     if (value === null || value === undefined) return null
-    return this.format(value as string | number)
+    const c = this.canonical(value)
+    if (c === null) throw this.invalid(value)
+    return c
   }
-  override fromDb(value: unknown): string | null {
+  /**
+   * A saved value (Django's `get_db_prep_save`): rounded to `decimalPlaces` on its digits, half away from zero; on
+   * SQLite/D1 refused with `DataError` beyond {@link SQLITE_DECIMAL_DIGITS} significant digits instead of rounded.
+   */
+  override dbSaveParam(value: unknown, dialect: Dialect): Sql {
+    if (value === null || value === undefined) return Sql.raw('NULL')
+    const c = this.toDb(value as string) as string
+    const out = this.decimalPlaces !== undefined ? roundDecimal(c, this.decimalPlaces) : c
+    if (dialect === 'sqlite' && significantDigits(out) > SQLITE_DECIMAL_DIGITS) {
+      throw new DataError(
+        `${this}: ${out} has more than ${SQLITE_DECIMAL_DIGITS} significant digits, which SQLite and D1 can't store exactly (they keep decimals as 64-bit floats). Use Postgres for exact decimals of this size.`,
+      )
+    }
+    return Sql.param(out)
+  }
+  override fromDb(value: unknown, _dialect?: Dialect): string | null {
     if (value === null || value === undefined) return null
-    return this.format(typeof value === 'number' ? value : String(value))
+    // SQLite/D1 return floats: 15 significant digits are real, the rest binary noise (sums, averages).
+    const c = this.canonical(value)
+    if (c === null) return String(value)
+    return this.decimalPlaces !== undefined ? roundDecimal(c, this.decimalPlaces) : c
   }
+  /** Lookup values are compared as given, not rounded to `decimalPlaces` (as Django 4.2+). */
   override getPrepValue(value: unknown): unknown {
-    return typeof value === 'number' || typeof value === 'string' ? this.format(value) : value
+    if (typeof value !== 'number' && typeof value !== 'string' && typeof value !== 'bigint') return value
+    const c = this.canonical(value)
+    if (c === null) throw this.invalid(value)
+    return c
   }
   protected override deconstructExtra(): Record<string, unknown> {
+    if (this.unbounded) return { maxDigits: null, decimalPlaces: null }
     const out: Record<string, unknown> = {}
     if (this.maxDigits !== undefined) out.maxDigits = this.maxDigits
     if (this.decimalPlaces !== undefined) out.decimalPlaces = this.decimalPlaces
@@ -849,3 +1145,5 @@ export class BinaryField<const O extends FieldOptions<Uint8Array> = {}> extends 
     return { type: 'string', contentEncoding: 'base64' }
   }
 }
+
+setFloatFieldFactory(() => new FloatField())

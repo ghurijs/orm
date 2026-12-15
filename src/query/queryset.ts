@@ -9,6 +9,7 @@ import {
   Compiler,
   compileCount,
   compileOnConflict,
+  compileReturning,
   compileSelect,
   compileUpdate,
   compileWriteValue,
@@ -446,7 +447,9 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         const s = scope.compileQ(q)
         if (!s.isEmpty) where.push(s)
       }
-      const cols = entries.map(([, e], i) => new Sql().append(e.compile(scope)).append(` AS "x${i}"`))
+      const cols = entries.map(([, e], i) =>
+        new Sql().append(e.selectSql(e.compile(scope), scope)).append(` AS "x${i}"`),
+      )
       query = new Sql(['SELECT '])
         .append(Sql.join(cols))
         .append(' FROM ')
@@ -463,7 +466,8 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     } else {
       // Aggregate over a subquery of this queryset's rows.
       const innerState: QueryState = { ...state, values: null, prefetch: [], selectRelated: null }
-      const inner = compileSelect(innerState, compiler, { noOrdering: !isSliced(state) })
+      // Stored values (no text casts): the outer aggregate compares and sums them.
+      const inner = compileSelect(innerState, compiler, { noOrdering: !isSliced(state), rawColumns: true })
       const plan = inner.plan as ModelPlan
       scope = inner.scope
       const cols = entries.map(([, e], i) => {
@@ -494,7 +498,8 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
             throw new FieldError(`Cannot aggregate over '${src}' on a sliced/distinct/grouped queryset.`)
           ref = `"agg_sub"."${alias}"`
         }
-        return Sql.raw(`${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${ref}) AS "x${i}"`)
+        const agg = Sql.raw(`${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${ref})`)
+        return new Sql().append(e.selectSql(agg, scope)).append(` AS "x${i}"`)
       })
       query = new Sql(['SELECT '])
         .append(Sql.join(cols))
@@ -703,7 +708,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
       .append(')')
       .append(compileOnConflict(this.model, new Compiler(d, conn.features), spec))
     const readBack = returning ? [...new Set(returning.flatMap(([, fs]) => fs))] : meta.concreteFields
-    q.append(' RETURNING ').append(Sql.join(readBack.map((f) => ident(f.column))))
+    q.append(compileReturning(readBack, d))
     const { sql, params } = q.render(d)
     const res = await conn.execute(sql, params)
     this._resultCache = null
@@ -800,7 +805,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
             } else q.append(' DEFAULT VALUES')
             if (opts.ignoreConflicts) q.append(' ON CONFLICT DO NOTHING')
             if (onConflict) q.append(onConflict)
-            if (back.length) q.append(' RETURNING ').append(Sql.join(back.map((f) => ident(f.column))))
+            if (back.length) q.append(compileReturning(back, d))
             const { sql, params } = q.render(d)
             const res = await tx.execute(sql, params)
             // With updateConflicts a row may have become an update of an existing row: its stored key wins,
@@ -862,7 +867,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
             const cases = composite ? new Sql(['CASE']) : new Sql(['CASE ']).append(ident(pk.column))
             for (const o of batch) {
               const v = (o as any)[f.attname]
-              let param = v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, d)
+              let param = f.dbSaveParam(v, d)
               const t = f.dbType(d)
               if (d === 'postgresql' && t && f.internalType !== 'JSONField')
                 param = param.wrap('CAST(', ` AS ${t})`)

@@ -129,6 +129,7 @@ export function canonicalJson(value: unknown): string {
   const norm = (v: unknown, key?: string): unknown => {
     if (v instanceof Date) return v.toISOString()
     if (v instanceof Uint8Array) return { __bytes: [...v] }
+    if (typeof v === 'bigint') return { __bigint: v.toString() }
     // dbDefault / GeneratedField expressions compare by what they deconstruct to.
     if (v instanceof Expression) {
       const d = v.deconstruct()

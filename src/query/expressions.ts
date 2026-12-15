@@ -39,6 +39,15 @@ export abstract class Expression {
     return null
   }
 
+  /**
+   * The compiled expression as an outermost select-list item: the output field may wrap it so the driver returns it
+   * exactly (`CAST(… AS TEXT)` for 64-bit integers on SQLite/D1). Never used inside comparisons.
+   */
+  selectSql(compiled: Sql, scope: CompileScope): Sql {
+    const f = this.outputField(scope)
+    return f ? f.selectSql(compiled, scope.dialect) : compiled
+  }
+
   /** Does the expression refer to a column (`F()`)? A `dbDefault` can't. */
   get containsColumnReferences(): boolean {
     return false
@@ -178,6 +187,52 @@ export function Value(value: unknown, field?: Field<any, any>): ValueExpression 
   return new ValueExpression(value, field)
 }
 
+const INTEGER_TYPES = new Set([
+  'IntegerField',
+  'BigIntegerField',
+  'SmallIntegerField',
+  'PositiveIntegerField',
+  'PositiveBigIntegerField',
+  'PositiveSmallIntegerField',
+  'AutoField',
+  'BigAutoField',
+  'SmallAutoField',
+])
+
+let floatFieldFactory: (() => Field<any, any>) | null = null
+/** @internal fields/scalar.ts installs `() => new FloatField()` (no import cycle). */
+export function setFloatFieldFactory(fn: () => Field<any, any>): void {
+  floatFieldFactory = fn
+}
+
+type NumericKind = 'int' | 'float' | 'decimal'
+
+/** The numeric kind of an operand: an integer / float / decimal field, or a plain JS number literal. */
+function numericKind(e: Expression, scope: CompileScope): NumericKind | null {
+  if (e instanceof ValueExpression && !e.field) {
+    const v = e.value
+    if (typeof v === 'bigint') return 'int'
+    if (typeof v === 'number' && Number.isFinite(v)) return Number.isSafeInteger(v) ? 'int' : 'float'
+    return null
+  }
+  const t = e.outputField(scope)?.internalType
+  if (!t) return null
+  if (INTEGER_TYPES.has(t)) return 'int'
+  if (t === 'FloatField') return 'float'
+  if (t === 'DecimalField') return 'decimal'
+  return null
+}
+
+/** A safe integer literal (number or 64-bit bigint), which SQLite must see as an INTEGER next to an integer column. */
+function integerLiteral(e: Expression): boolean {
+  if (!(e instanceof ValueExpression) || e.field) return false
+  const v = e.value
+  return (
+    (typeof v === 'number' && Number.isSafeInteger(v)) ||
+    (typeof v === 'bigint' && v >= -(2n ** 63n) && v < 2n ** 63n)
+  )
+}
+
 export class CombinedExpression extends Expression {
   readonly lhs: Expression
   readonly rhs: Expression
@@ -192,13 +247,42 @@ export class CombinedExpression extends Expression {
   }
   compile(scope: CompileScope): Sql {
     const s = new Sql(['('])
-    s.append(this.lhs.compile(scope))
+    let lhs = this.operand(this.lhs, this.rhs, scope)
+    // SQLite/D1 store a whole decimal (13.00) as INTEGER under NUMERIC affinity: dividing two such values would
+    // truncate. Divide as REAL whenever a decimal is involved (Postgres divides numerics exactly).
+    if (
+      scope.dialect === 'sqlite' &&
+      this.op === '/' &&
+      (numericKind(this.lhs, scope) === 'decimal' || numericKind(this.rhs, scope) === 'decimal')
+    )
+      lhs = lhs.wrap('CAST(', ' AS REAL)')
+    s.append(lhs)
     s.append(` ${this.op} `)
-    s.append(this.rhs.compile(scope))
+    s.append(this.operand(this.rhs, this.lhs, scope))
     s.append(')')
     return s
   }
+  /**
+   * SQLite/D1 drivers bind JS numbers as REAL: next to an integer operand an integer literal is cast to INTEGER, so
+   * `"big" - 1` stays an exact 64-bit integer. Next to a decimal or float it stays REAL, so `13 / 3` isn't truncated.
+   */
+  private operand(e: Expression, other: Expression, scope: CompileScope): Sql {
+    if (scope.dialect === 'sqlite' && integerLiteral(e) && numericKind(other, scope) === 'int') {
+      const v = (e as ValueExpression).value
+      return Sql.param(typeof v === 'bigint' ? v.toString() : v).wrap('CAST(', ' AS INTEGER)')
+    }
+    return e.compile(scope)
+  }
+  /** Django's combined output types: integer with float is a float, integer with decimal a decimal. */
   override outputField(scope: CompileScope): Field<any, any> | undefined {
+    const lk = numericKind(this.lhs, scope)
+    const rk = numericKind(this.rhs, scope)
+    if (lk && rk && lk !== rk) {
+      if ((lk === 'float' || rk === 'float') && floatFieldFactory) return floatFieldFactory()
+      if (lk === 'decimal') return this.lhs.outputField(scope)
+      if (rk === 'decimal') return this.rhs.outputField(scope)
+    }
+    if (lk === 'float' && !this.lhs.outputField(scope) && floatFieldFactory) return floatFieldFactory()
     return this.lhs.outputField(scope) ?? this.rhs.outputField(scope)
   }
   override get containsAggregate(): boolean {
@@ -389,6 +473,11 @@ export class Aggregate extends Expression {
     if (this.fn === 'COUNT') return undefined
     return this.sourceField(scope)
   }
+  override selectSql(compiled: Sql, scope: CompileScope): Sql {
+    if (this.fn === 'COUNT' || this.fn === 'AVG') return compiled
+    const f = this.sourceField(scope)
+    return f ? f.selectSql(compiled, scope.dialect) : compiled
+  }
   override convertValue(value: unknown, scope: CompileScope): unknown {
     if (this.fn === 'COUNT') return value === null || value === undefined ? 0 : Number(value)
     if (value === null || value === undefined) return null
@@ -398,7 +487,14 @@ export class Aggregate extends Expression {
       return Number(value)
     }
     if (f) {
-      if (this.fn === 'SUM' && f.internalType !== 'DecimalField' && f.internalType !== 'DurationField') {
+      // A 64-bit integer field converts its sum like its values (exact in 'bigint' / 'string' mode).
+      const bigInteger = typeof (f as { mode?: unknown }).mode === 'string'
+      if (
+        this.fn === 'SUM' &&
+        !bigInteger &&
+        f.internalType !== 'DecimalField' &&
+        f.internalType !== 'DurationField'
+      ) {
         return Number(value)
       }
       return f.fromDb(value, scope.dialect)

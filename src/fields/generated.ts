@@ -76,6 +76,9 @@ export class GeneratedField<T = any> extends Field<T, GeneratedFieldOptions<T>> 
   override dbParam(value: unknown, dialect: Dialect): Sql {
     return this.outputField.dbParam(value, dialect)
   }
+  override selectSql(column: Sql, dialect: Dialect): Sql {
+    return this.outputField.selectSql(column, dialect)
+  }
   override getDefault(): T | null {
     return null
   }
