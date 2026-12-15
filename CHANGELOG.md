@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.16
 
 > **Upgrade check: the same errors on every database.** Two mistakes that only failed on Postgres now fail on SQLite
 > and D1 too, so your tests catch them: saving text longer than a `CharField`'s `maxLength` (or a `SlugField`,
