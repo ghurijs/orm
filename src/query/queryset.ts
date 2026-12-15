@@ -31,6 +31,7 @@ import {
   Q,
   type QNode,
 } from './expressions'
+import { applyFetchMode, FetchMode } from './fetch-modes'
 import { isPkSet, pkIn, pkMatch, pkWidth } from './pk'
 import { Prefetch, prefetchRelatedObjects } from './prefetch'
 import { ident, Sql } from './sql'
@@ -214,6 +215,17 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
   }
 
   /** Load reverse FK / M2M (or FK) relations with one extra query per lookup. */
+  /**
+   * How the instances this query loads fetch a related object that is not loaded yet (Django 6.1): `FETCH_ONE`
+   * (the default), `FETCH_PEERS` (one query for every instance of this result) or `FETCH_RAISE`. Related objects
+   * they fetch get the same mode.
+   */
+  fetchMode(mode: FetchMode): QuerySet<T> {
+    if (!(mode instanceof FetchMode))
+      throw new TypeError(`fetchMode() expects FETCH_ONE, FETCH_PEERS or FETCH_RAISE, got ${String(mode)}.`)
+    return this.chain({ fetchMode: mode })
+  }
+
   prefetchRelated(...lookups: Array<string | Prefetch | null>): QuerySet<T> {
     if (lookups.length === 1 && lookups[0] === null) return this.chain({ prefetch: [] })
     return this.chain({ prefetch: [...this.state.prefetch, ...(lookups as Array<string | Prefetch>)] })
@@ -280,6 +292,7 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     let results: T[]
     if (plan.kind === 'model') {
       results = rows.map((r) => readModelRow(plan, r, scope, this.state.using) as T)
+      if (this.state.fetchMode) applyFetchMode(results as unknown as BaseModel[], this.state.fetchMode, plan)
       if (this.state.prefetch.length && results.length) {
         await prefetchRelatedObjects(
           results as unknown as BaseModel[],

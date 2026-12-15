@@ -158,6 +158,9 @@ export class Manager<T = any> {
   selectRelated(...paths: Array<string | null>): QuerySet<T> {
     return this.getQueryset().selectRelated(...paths)
   }
+  fetchMode(mode: import('../query/fetch-modes').FetchMode): QuerySet<T> {
+    return this.getQueryset().fetchMode(mode)
+  }
   prefetchRelated(...lookups: Array<string | import('../query/prefetch').Prefetch | null>): QuerySet<T> {
     return this.getQueryset().prefetchRelated(...lookups)
   }

@@ -1,5 +1,7 @@
 import { ImproperlyConfigured } from '@ghuri/core'
+import { FieldFetchBlocked } from '../errors'
 import { ForeignKey, type ManyToManyField, type RelatedObject } from '../fields/related'
+import { FETCH_PEERS, FETCH_RAISE, fetchForPeers, withMode } from '../query/fetch-modes'
 import type { Options } from './options'
 import { ManyRelatedManager, RelatedManager } from './related-managers'
 import type { BaseModel, ModelClass } from './types'
@@ -118,10 +120,25 @@ function forwardDescriptor(f: ForeignKey): PropertyDescriptor {
       }
       return new RelatedRef(async () => {
         if (state.fieldsCache.has(f.name)) return state.fieldsCache.get(f.name)
-        const obj = await f.relatedModel._baseManager
-          .getQueryset()
-          .using(state.db ?? 'default')
-          .get({ [f.targetField.name]: id })
+        const mode = state.fetchMode
+        if (mode === FETCH_RAISE) throw blocked(this, f.name)
+        const db = state.db ?? 'default'
+        if (mode === FETCH_PEERS && state.peers) {
+          await fetchForPeers(
+            state.peers,
+            f.name,
+            (o) =>
+              (o._state.db ?? 'default') === db &&
+              !o._state.fieldsCache.has(f.name) &&
+              !isNull((o as any)[f.attname]),
+            (objs) => loadForwardForPeers(objs, f, db),
+          )
+          if (state.fieldsCache.has(f.name) && (this as any)[f.attname] === id)
+            return state.fieldsCache.get(f.name)
+        }
+        const obj = await withMode(f.relatedModel._baseManager.getQueryset().using(db), this).get({
+          [f.targetField.name]: id,
+        })
         state.fieldsCache.set(f.name, obj)
         return obj
       })
@@ -210,11 +227,29 @@ export function installReverseDescriptor(target: ModelClass, rel: RelatedObject)
             if (value === null || value === undefined) {
               throw new rel.relatedModel.DoesNotExist(`${targetMeta.objectName} has no ${accessor}.`)
             }
+            const mode = state.fetchMode
+            if (mode === FETCH_RAISE) throw blocked(this, accessor)
+            const db = state.db ?? 'default'
+            if (mode === FETCH_PEERS && state.peers) {
+              await fetchForPeers(
+                state.peers,
+                accessor,
+                (o) =>
+                  (o._state.db ?? 'default') === db &&
+                  !o._state.fieldsCache.has(accessor) &&
+                  !isNull((o as any)[fk.targetField.attname]),
+                (objs) => loadReverseOneForPeers(objs, rel, db),
+              )
+              if (state.fieldsCache.has(accessor)) {
+                const cached = state.fieldsCache.get(accessor) as BaseModel | null
+                if (cached) return cached
+                throw new rel.relatedModel.DoesNotExist(`${targetMeta.objectName} has no ${accessor}.`)
+              }
+            }
             try {
-              const obj = (await rel.relatedModel._baseManager
-                .getQueryset()
-                .using(state.db ?? 'default')
-                .get({ [fk.name]: value })) as BaseModel
+              const obj = (await withMode(rel.relatedModel._baseManager.getQueryset().using(db), this).get({
+                [fk.name]: value,
+              })) as BaseModel
               state.fieldsCache.set(accessor, obj)
               obj._state.fieldsCache.set(fk.name, this)
               return obj
@@ -251,4 +286,47 @@ export function installReverseDescriptor(target: ModelClass, rel: RelatedObject)
     },
     owner,
   )
+}
+
+function isNull(v: unknown): boolean {
+  return v === null || v === undefined
+}
+
+function blocked(obj: BaseModel, name: string): FieldFetchBlocked {
+  return new FieldFetchBlocked(
+    `Fetching of ${(obj.constructor as ModelClass)._meta.objectName}.${name} blocked.`,
+  )
+}
+
+/** `FETCH_PEERS` for a forward foreign key: load the targets of `objs` in one query and cache them. */
+async function loadForwardForPeers(objs: BaseModel[], f: ForeignKey, db: string): Promise<void> {
+  const tf = f.targetField
+  const ids = [...new Set(objs.map((o) => (o as any)[f.attname]))]
+  const related = (await withMode(f.relatedModel._baseManager.getQueryset().using(db), objs[0])
+    .filter({ [`${tf.name}__in`]: ids })
+    .fetch()) as BaseModel[]
+  const byKey = new Map(related.map((r) => [(r as any)[tf.attname], r]))
+  const acc = f.oneToOne && f.remoteField ? f.remoteField.getAccessorName() : undefined
+  for (const o of objs) {
+    const r = byKey.get((o as any)[f.attname])
+    if (!r) continue // missing target: the instance's own read raises DoesNotExist
+    o._state.fieldsCache.set(f.name, r)
+    if (acc) r._state.fieldsCache.set(acc, o)
+  }
+}
+
+/** `FETCH_PEERS` for a reverse one-to-one: load the related rows of `objs` in one query and cache them (or null). */
+async function loadReverseOneForPeers(objs: BaseModel[], rel: RelatedObject, db: string): Promise<void> {
+  const fk = rel.field as ForeignKey
+  const accessor = rel.getAccessorName()!
+  const vals = [...new Set(objs.map((o) => (o as any)[fk.targetField.attname]))]
+  const related = (await withMode(rel.relatedModel._baseManager.getQueryset().using(db), objs[0])
+    .filter({ [`${fk.name}__in`]: vals })
+    .fetch()) as BaseModel[]
+  const byKey = new Map(related.map((r) => [(r as any)[fk.attname], r]))
+  for (const o of objs) {
+    const r = byKey.get((o as any)[fk.targetField.attname]) ?? null
+    o._state.fieldsCache.set(accessor, r)
+    if (r) r._state.fieldsCache.set(fk.name, o)
+  }
 }

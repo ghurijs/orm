@@ -1,5 +1,6 @@
 import { atomic } from '../db/connections'
 import type { ForeignKey, ManyToManyField, RelatedObject } from '../fields/related'
+import { withMode } from '../query/fetch-modes'
 import { pkKey } from '../query/pk'
 import type { QuerySet } from '../query/queryset'
 import { m2mChanged } from '../signals'
@@ -54,7 +55,7 @@ export class RelatedManager<T = any> extends Manager<T> {
 
   override getQueryset(): QuerySet<T> {
     const value = this.value
-    const qs = (this.model._defaultManager.getQueryset() as QuerySet<T>)
+    const qs = withMode(this.model._defaultManager.getQueryset() as QuerySet<T>, this.instance)
       .using(this.db)
       .filter({ [this.field.name]: value } as any)
     const cached = this.instance._state.prefetched.get(this.accessor)
@@ -241,7 +242,7 @@ export class ManyRelatedManager<T = any> extends Manager<T> {
 
   override getQueryset(): QuerySet<T> {
     const ids = this.throughQs().valuesList(this.tgtFk.attname, { flat: true })
-    const qs = (this.model._defaultManager.getQueryset() as QuerySet<T>)
+    const qs = withMode(this.model._defaultManager.getQueryset() as QuerySet<T>, this.instance)
       .using(this.db)
       .filter({ [`${this.tgtFk.targetField.name}__in`]: ids } as any)
     const cached = this.instance._state.prefetched.get(this.accessor)

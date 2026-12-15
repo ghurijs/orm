@@ -2,6 +2,7 @@ import { FieldError } from '../errors'
 import { ForeignKey, ManyToManyField, type RelatedObject } from '../fields/related'
 import type { BaseModel, ModelClass } from '../models/types'
 import { LOOKUP_SEP } from '../utils'
+import { withMode } from './fetch-modes'
 import type { QuerySet } from './queryset'
 
 /** `prefetchRelated(new Prefetch('comments', { queryset: Comment.objects.filter(...), toAttr: 'approved' }))` */
@@ -86,7 +87,7 @@ async function prefetchForward(
   const target = f.relatedModel
   const tf = f.targetField
   const related = ids.length
-    ? ((await (qs ?? target._baseManager.getQueryset())
+    ? ((await (qs ?? withMode(target._baseManager.getQueryset(), objs[0]))
         .filter({ [`${tf.name}__in`]: ids })
         .fetch()) as BaseModel[])
     : []
@@ -110,7 +111,7 @@ async function prefetchReverseOne(
     objs.map((o) => (o as any)[fk.targetField.attname]).filter((v) => v !== null && v !== undefined),
   )
   const related = vals.length
-    ? ((await (qs ?? rel.relatedModel._baseManager.getQueryset())
+    ? ((await (qs ?? withMode(rel.relatedModel._baseManager.getQueryset(), objs[0]))
         .filter({ [`${fk.name}__in`]: vals })
         .fetch()) as BaseModel[])
     : []
@@ -138,7 +139,7 @@ async function prefetchReverseMany(
     objs.map((o) => (o as any)[fk.targetField.attname]).filter((v) => v !== null && v !== undefined),
   )
   const related = vals.length
-    ? ((await (qs ?? rel.relatedModel._defaultManager.getQueryset())
+    ? ((await (qs ?? withMode(rel.relatedModel._defaultManager.getQueryset(), objs[0]))
         .filter({ [`${fk.name}__in`]: vals })
         .fetch()) as BaseModel[])
     : []
@@ -186,7 +187,7 @@ async function prefetchM2M(
     : []
   const tgtIds = unique(pairs.map((p) => p[1]))
   const targets = tgtIds.length
-    ? ((await (qs ?? targetModel._defaultManager.getQueryset())
+    ? ((await (qs ?? withMode(targetModel._defaultManager.getQueryset(), objs[0]))
         .filter({ [`${tgtFk.targetField.name}__in`]: tgtIds })
         .fetch()) as BaseModel[])
     : []
