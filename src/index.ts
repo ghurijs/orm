@@ -4,6 +4,7 @@
 import './models/relations'
 import './drizzle'
 import './checks'
+import './repeated-queries'
 
 export { BaseConnection, captureQueries, onQuery, type QueryEvent } from './db/base'
 export {
@@ -23,6 +24,7 @@ export {
   DataError,
   FieldDoesNotExist,
   FieldError,
+  FieldFetchBlocked,
   IntegrityError,
   NotSupportedError,
   ProtectedError,
@@ -83,6 +85,7 @@ export {
   Value,
   ValueExpression,
 } from './query/expressions'
+export { FETCH_ONE, FETCH_PEERS, FETCH_RAISE, FetchMode } from './query/fetch-modes'
 export { Prefetch, prefetchRelatedObjects } from './query/prefetch'
 export {
   type AggregateSpec,

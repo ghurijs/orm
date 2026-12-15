@@ -3,6 +3,9 @@ import { GhuriError } from '@ghuri/core'
 /** A lookup, field name or expression is invalid (Django's FieldError). */
 export class FieldError extends GhuriError {}
 
+/** A related object was read under `FETCH_RAISE` without being loaded first (Django's `FieldFetchBlocked`). */
+export class FieldFetchBlocked extends GhuriError {}
+
 /** `_meta.getField()` was asked for a field that doesn't exist (Django's FieldDoesNotExist). */
 export class FieldDoesNotExist extends FieldError {}
 

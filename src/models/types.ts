@@ -64,6 +64,10 @@ export interface ModelState {
   deferred: Set<string>
   /** Annotation names set on this instance. */
   annotations: Set<string>
+  /** How a missing related object is loaded (`QuerySet.fetchMode()`); unset means `FETCH_ONE`. */
+  fetchMode?: import('../query/fetch-modes').FetchMode
+  /** Instances from the same query, for `FETCH_PEERS`. */
+  peers?: import('../query/fetch-modes').PeerGroup
 }
 
 /** Static side of every model class. */

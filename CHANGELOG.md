@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Fetch modes** (Django 6.1): `QuerySet.fetchMode(FETCH_PEERS)` loads a foreign key or one-to-one object for every
+  instance of a result the first time any of them reads it (one query instead of one per instance, shared by concurrent
+  reads); `FETCH_RAISE` makes such a read reject with `FieldFetchBlocked`; `FETCH_ONE` is the default. Objects loaded
+  for an instance get its mode. Exported: `FETCH_ONE`, `FETCH_PEERS`, `FETCH_RAISE`, `FetchMode`, `FieldFetchBlocked`.
+- **Repeated-query warning**: with `DEBUG`, a request that runs the same `SELECT` five times or more logs a warning that
+  names the statement. `REPEATED_QUERY_WARNING` sets the threshold; `false` turns it off.
+
 ## 0.1.0-alpha.14
 
 > **Upgrade check: 64-bit values above 2^53.** A `BigIntegerField`, `PositiveBigIntegerField` or `BigAutoField`

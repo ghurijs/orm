@@ -7,6 +7,7 @@ import { DateField, IntegerField } from '../fields/scalar'
 import type { BaseModel, ModelClass } from '../models/types'
 import { LOOKUP_SEP } from '../utils'
 import { type Aggregate, type CompileScope, DatabaseDefault, Expression, OrderBy, QNode } from './expressions'
+import type { FetchMode } from './fetch-modes'
 import { pkColumnsSql } from './pk'
 import { type Dialect, ident, Param, Sql, sql } from './sql'
 
@@ -45,6 +46,8 @@ export interface QueryState {
   groupBy: string[] | null
   isNone: boolean
   using?: string
+  /** `fetchMode()`: how the loaded instances fetch missing related objects. */
+  fetchMode?: FetchMode
 }
 
 export function emptyState(model: ModelClass): QueryState {

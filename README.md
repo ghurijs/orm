@@ -243,6 +243,9 @@ Reverse relations are known once the declaring model is registered (INSTALLED_AP
 `selectRelated('author', 'category__parent')` joins forward FKs / one-to-ones in the same query.
 `prefetchRelated('tags', 'comments', 'posts__tags', new Prefetch('comments', { queryset, toAttr }))` runs one
 extra query per relation.
+`fetchMode(FETCH_PEERS)` (Django 6.1) loads a foreign key or one-to-one for every instance of a result the first time
+any of them reads it; `FETCH_RAISE` makes such a read reject with `FieldFetchBlocked`. With `DEBUG`, a request that runs
+the same `SELECT` five times or more logs a warning (`REPEATED_QUERY_WARNING`: threshold, or `false`).
 
 `ON DELETE` is emulated by the ORM (like Django), identical on all backends: `CASCADE`, `PROTECT`
 (→ `ProtectedError`), `RESTRICT` (→ `RestrictedError` unless also cascaded), `SET_NULL`, `SET_DEFAULT`,
