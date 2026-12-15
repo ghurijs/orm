@@ -90,7 +90,8 @@ Outside `INSTALLED_APPS` (scripts, tests) use `Meta.appLabel` or `registerModels
 
 `dbTable` (default `${appLabel}_${modelname}`), `ordering`, `verboseName`, `verboseNamePlural`,
 `uniqueTogether`, `indexes` (`{ fields: ['-createdAt', 'slug'], name?, unique?, condition? }`),
-`constraints` (`{ type: 'unique', fields, name, condition? }` / `{ type: 'check', check, name }`), `abstract`,
+`constraints` (`{ type: 'unique', fields, name, condition? }` / `{ type: 'check', check, name }`; `condition` and
+`check` are filters, `Q({ isDefault: true })`, written as SQL for each database; a string is raw SQL), `abstract`,
 `permissions`, `defaultPermissions` (`['add','change','delete','view']`), `getLatestBy`, `appLabel`,
 `managed`, `defaultManagerName`.
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+> **Upgrade check: the same errors on every database.** Two mistakes that only failed on Postgres now fail on SQLite
+> and D1 too, so your tests catch them: saving text longer than a `CharField`'s `maxLength` (or a `SlugField`,
+> `EmailField`, `URLField`, `FileField`) raises `DataError`, and a `UUIDField` value that is not a UUID (`''`,
+> `'nope'`) in a filter, exclude or save raises `ValidationError` (“nope” is not a valid UUID.), as in Django. Look
+> for `exclude({ pk: maybeId ?? '' })`-style code and for values cut to the wrong length.
+
+- **Constraint and index conditions as filters**: `{ type: 'unique', fields, name, condition: Q({ isDefault: true }) }`,
+  `{ type: 'check', check: Q({ qty__gte: 0 }), name }` and index `condition: Q(...)`, compiled for each database
+  (`true` on Postgres, `1` on SQLite/D1), as Django's `UniqueConstraint` / `CheckConstraint`. Strings stay raw SQL.
+  Migrations write them as `Q(...)` (`Q` is exported from `@ghuri/orm/migrations`).
+- **Too-long text fails everywhere**: SQLite and D1 refuse text longer than its `varchar(n)` column with
+  `DataError`, as Postgres does (characters counted like Postgres).
+- **Invalid UUIDs fail everywhere**: `UUIDField` validates strings in lookups and saves (`ValidationError`).
+- Postgres data errors (value too long, invalid input syntax, out of range: SQLSTATE class 22) are `DataError`
+  instead of `DatabaseError`, as in Django.
+
 ## 0.1.0-alpha.15
 
 - **Fetch modes** (Django 6.1): `QuerySet.fetchMode(FETCH_PEERS)` loads a foreign key or one-to-one object for every

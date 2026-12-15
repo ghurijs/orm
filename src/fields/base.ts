@@ -1,4 +1,5 @@
 import { ValidationError } from '@ghuri/core'
+import { DataError } from '../errors'
 import type { BaseModel, ModelClass } from '../models/types'
 import { DatabaseDefault, Expression } from '../query/expressions'
 import { type Dialect, Sql } from '../query/sql'
@@ -265,10 +266,28 @@ export abstract class Field<T = unknown, O extends FieldOptions = FieldOptions> 
   /**
    * Placeholder SQL for a value being saved (INSERT / UPDATE; Django's `get_db_prep_save`). The same as
    * `dbParam()` except where saving adjusts or refuses a value a lookup would compare as given (`DecimalField`
-   * rounds to `decimalPlaces`, and refuses digits SQLite can't keep).
+   * rounds to `decimalPlaces`, and refuses digits SQLite can't keep). Text longer than a `varchar(n)` column is
+   * refused on SQLite and D1 too (`DataError`), as Postgres does: those databases would store it.
    */
   dbSaveParam(value: unknown, dialect: Dialect): Sql {
-    return value === null || value === undefined ? Sql.raw('NULL') : this.dbParam(value, dialect)
+    if (value === null || value === undefined) return Sql.raw('NULL')
+    if (dialect !== 'postgresql' && typeof value === 'string' && this.maxLength !== undefined) {
+      if (value.length > this.maxLength) this.checkLength(value)
+    }
+    return this.dbParam(value, dialect)
+  }
+
+  /** Refuse `value` when the Postgres column of this field is `varchar(n)` and it has more than n characters. */
+  protected checkLength(value: string): void {
+    const limit = /^varchar\((\d+)\)$/.exec(this.dbType('postgresql') ?? '')
+    if (!limit) return
+    const max = Number(limit[1])
+    let chars = 0
+    for (const _ of value) if (++chars > max) break
+    if (chars > max) {
+      const where = this.model ? `${this.model._meta.objectName}.${this.name}` : this.name
+      throw new DataError(`value too long for type character varying(${max}) (${where})`)
+    }
   }
 
   /** Placeholder SQL for a value of this field (JSONField casts on PostgreSQL). */

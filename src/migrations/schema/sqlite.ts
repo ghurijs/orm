@@ -49,7 +49,7 @@ export class SqliteSchemaEditor extends BaseSchemaEditor {
 
   createUniqueSql(model: ModelClass, u: UniqueSpec, table = model._meta.dbTable): string {
     const cols = this.columnsFor(model, u.fields)
-    const where = u.condition ? ` WHERE ${u.condition}` : ''
+    const where = u.condition ? ` WHERE ${this.conditionSql(model, u.condition)}` : ''
     return `CREATE UNIQUE INDEX ${this.quoteName(u.name)} ON ${this.quoteName(table)} (${cols.join(', ')})${where}`
   }
 
