@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.15
 
 - **Fetch modes** (Django 6.1): `QuerySet.fetchMode(FETCH_PEERS)` loads a foreign key or one-to-one object for every
   instance of a result the first time any of them reads it (one query instead of one per instance, shared by concurrent
