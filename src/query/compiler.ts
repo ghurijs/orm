@@ -1,5 +1,5 @@
 import type { DatabaseFeatures } from '../db/types'
-import { FieldError, NotSupportedError } from '../errors'
+import { DataError, FieldError, NotSupportedError } from '../errors'
 import type { Field } from '../fields/base'
 import { CompositePrimaryKey } from '../fields/composite'
 import { ForeignKey, ManyToManyField, RelatedObject } from '../fields/related'
@@ -8,7 +8,7 @@ import type { BaseModel, ModelClass } from '../models/types'
 import { LOOKUP_SEP } from '../utils'
 import { type Aggregate, type CompileScope, DatabaseDefault, Expression, OrderBy, QNode } from './expressions'
 import { pkColumnsSql } from './pk'
-import { type Dialect, ident, Sql, sql } from './sql'
+import { type Dialect, ident, Param, Sql, sql } from './sql'
 
 // ---- query state --------------------------------------------------------------------------------
 
@@ -149,6 +149,37 @@ export const TRANSFORMS = new Set([
   'quarter',
   'time',
 ])
+
+/** A `bigint` literal's digits, or `DataError` outside the 64-bit range (SQLite would turn it into a float). */
+function int64Literal(value: bigint): string {
+  if (value < -(2n ** 63n) || value >= 2n ** 63n)
+    throw new DataError(`The integer ${value} is out of range for a 64-bit integer.`)
+  return value.toString()
+}
+
+const INT16: [bigint, bigint] = [-32768n, 32767n]
+const INT32: [bigint, bigint] = [-2147483648n, 2147483647n]
+const INT64: [bigint, bigint] = [-(2n ** 63n), 2n ** 63n - 1n]
+const PG_INTEGER_RANGES: Record<string, [bigint, bigint]> = {
+  SmallIntegerField: INT16,
+  PositiveSmallIntegerField: INT16,
+  SmallAutoField: INT16,
+  IntegerField: INT32,
+  PositiveIntegerField: INT32,
+  AutoField: INT32,
+  BigIntegerField: INT64,
+  PositiveBigIntegerField: INT64,
+  BigAutoField: INT64,
+}
+
+/** The range of an integer field's column: per type on Postgres; SQLite/D1 store any 64-bit integer in each. */
+function integerRange(field: Field<any, any> | undefined, dialect: Dialect): [bigint, bigint] | null {
+  let f = field
+  if (f instanceof ForeignKey) f = f.targetField
+  const range = f ? PG_INTEGER_RANGES[f.internalType] : undefined
+  if (!range) return null
+  return dialect === 'postgresql' ? range : INT64
+}
 
 function isModelInstance(v: unknown): v is BaseModel {
   return (
@@ -499,16 +530,19 @@ export class Scope implements CompileScope {
       // Untyped parameters would be inferred as text: give literals an explicit type.
       if (value instanceof Date) return Sql.param(value.toISOString()).wrap('CAST(', ' AS timestamptz)')
       if (typeof value === 'boolean') return Sql.param(value).wrap('CAST(', ' AS boolean)')
+      if (typeof value === 'bigint') return Sql.param(int64Literal(value)).wrap('CAST(', ' AS bigint)')
       if (typeof value === 'number')
         return Sql.param(value).wrap(
           'CAST(',
-          Number.isInteger(value) ? ' AS bigint)' : ' AS double precision)',
+          Number.isSafeInteger(value) ? ' AS bigint)' : ' AS double precision)',
         )
       if (typeof value === 'string') return Sql.param(value).wrap('CAST(', ' AS text)')
       return Sql.param(value)
     }
     if (value instanceof Date) return Sql.param(value.toISOString())
     if (typeof value === 'boolean') return Sql.param(value ? 1 : 0)
+    // A bigint literal is an exact integer (a JS number is bound as REAL; arithmetic casts it, see CombinedExpression).
+    if (typeof value === 'bigint') return Sql.param(int64Literal(value)).wrap('CAST(', ' AS INTEGER)')
     return Sql.param(value)
   }
 
@@ -654,7 +688,7 @@ export class Scope implements CompileScope {
     }
     if (r.kind === 'annotation') {
       const lhs = r.expr.compile(this)
-      return this.compileLookup(lhs, r.expr.outputField(this), r.rest, value, key)
+      return this.compileLookup(lhs, r.expr.outputField(this), r.rest, value, key, true)
     }
     if (r.field instanceof CompositePrimaryKey)
       return this.compileCompositeLookup(r.entry, r.field, r.rest, value, key)
@@ -825,7 +859,8 @@ export class Scope implements CompileScope {
 
   private prepValue(v: unknown, field: Field<any, any> | undefined): Sql {
     if (v instanceof Expression) return v.compile(this)
-    if (isQuerySetLike(v)) return compileSubquery(v.state, this.compiler)
+    // A scalar subquery (`filter({ x: qs.valuesList('y', { flat: true }) })`) needs its parentheses.
+    if (isQuerySetLike(v)) return compileSubquery(v.state, this.compiler).wrap('(', ')')
     let value = v
     if (isModelInstance(value) && !(field instanceof ForeignKey)) value = value.pk
     return this.compileValue(value, field)
@@ -844,12 +879,63 @@ export class Scope implements CompileScope {
     return lhs
   }
 
+  /**
+   * Django 5's integer overflow lookups: a value outside the column's integer range is decided here instead of being
+   * sent (Postgres would raise "out of range", SQLite compare it as a float). `exact` matches nothing; `gt`/`gte` match
+   * nothing above the range and every non-null row below it; `lt`/`lte` the reverse. `in` drops such values.
+   */
+  private integerOverflow(
+    lhs: Sql,
+    field: Field<any, any> | undefined,
+    lookup: string,
+    value: unknown,
+  ): Sql | null {
+    const range = integerRange(field, this.dialect)
+    if (!range || value === null || value === undefined) return null
+    const [lo, hi] = range
+    const side = (v: unknown): 'above' | 'below' | null => {
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return v > 0 ? 'above' : 'below'
+        return v > Number(hi) ? 'above' : v < Number(lo) ? 'below' : null
+      }
+      const n =
+        typeof v === 'bigint'
+          ? v
+          : typeof v === 'string' && /^\s*[-+]?\d+\s*$/.test(v)
+            ? BigInt(v.trim())
+            : null
+      return n === null ? null : n > hi ? 'above' : n < lo ? 'below' : null
+    }
+    if (lookup === 'in') {
+      if (
+        isQuerySetLike(value) ||
+        value instanceof Expression ||
+        typeof (value as any)?.[Symbol.iterator] !== 'function'
+      )
+        return null
+      const items = [...(value as Iterable<unknown>)]
+      const kept = items.filter((v) => side(v) === null)
+      if (kept.length === items.length) return null
+      return this.compileLookup(lhs, field, ['in'], kept, 'in')
+    }
+    if (!['exact', 'gt', 'gte', 'lt', 'lte'].includes(lookup)) return null
+    const where = side(value)
+    if (!where) return null
+    const none = Sql.raw('1 = 0')
+    const all = lhs.wrap('', ' IS NOT NULL')
+    if (lookup === 'exact') return none
+    if (lookup.startsWith('g')) return where === 'above' ? none : all
+    return where === 'above' ? all : none
+  }
+
   compileLookup(
     lhsIn: Sql,
     fieldIn: Field<any, any> | undefined,
     rest: string[],
     value: unknown,
     key: string,
+    /** The left side is an expression (an annotation), not a column: it has no SQLite type affinity. */
+    expressionLhs = false,
   ): Sql {
     let lhs = lhsIn
     let field = fieldIn
@@ -869,10 +955,42 @@ export class Scope implements CompileScope {
       )
     }
     const pg = this.dialect === 'postgresql'
+    // Django 5: a fractional bound on an integer field is rounded to the equivalent integer (Postgres would refuse
+    // "7.5" for a bigint parameter): gt/lte round down, gte/lt round up, exact matches nothing, `in` drops it.
+    if (integerRange(field, this.dialect) && !(value instanceof Expression)) {
+      const frac = (v: unknown): v is number =>
+        typeof v === 'number' && Number.isFinite(v) && !Number.isInteger(v)
+      if (lookup === 'exact' && frac(value)) return Sql.raw('1 = 0')
+      if ((lookup === 'gt' || lookup === 'lte') && frac(value)) value = Math.floor(value)
+      else if ((lookup === 'gte' || lookup === 'lt') && frac(value)) value = Math.ceil(value)
+      else if (lookup === 'range' && Array.isArray(value)) {
+        const [a, b] = value
+        value = [frac(a) ? Math.ceil(a) : a, frac(b) ? Math.floor(b) : b]
+      } else if (lookup === 'in' && Array.isArray(value)) value = value.filter((v) => !frac(v))
+    }
+    const overflow = this.integerOverflow(lhs, field, lookup, value)
+    if (overflow) return overflow
+    // A decimal lookup value is bound as text (exact). A column's NUMERIC affinity converts it for the comparison, but
+    // an expression (`F('total').div(F('qty'))`, `Sum('total')`) has no affinity on SQLite/D1, where a number never
+    // equals or exceeds a text: compare such expressions with the value as a number.
+    // The same holds for a 64-bit value beyond 2^53, bound as its digit string to stay exact: next to an integer
+    // expression it is cast to INTEGER (a numeric parameter is left alone, so `x__gt: 4.5` isn't truncated).
+    const numericValue = this.dialect === 'sqlite' && expressionLhs && field?.internalType === 'DecimalField'
+    const integerValue =
+      this.dialect === 'sqlite' && expressionLhs && integerRange(field, this.dialect) !== null
+    const rhs = (v: unknown): Sql => {
+      const s = this.prepValue(v, field)
+      if (v === null || v === undefined || v instanceof Expression || isQuerySetLike(v)) return s
+      if (numericValue) return s.wrap('CAST(', ' AS NUMERIC)')
+      const only = s.chunks.length === 1 ? s.chunks[0] : null
+      if (integerValue && only instanceof Param && typeof only.value === 'string')
+        return s.wrap('CAST(', ' AS INTEGER)')
+      return s
+    }
     switch (lookup) {
       case 'exact':
         if (value === null || value === undefined) return lhs.wrap('', ' IS NULL')
-        return new Sql().append(lhs).append(' = ').append(this.prepValue(value, field))
+        return new Sql().append(lhs).append(' = ').append(rhs(value))
       case 'iexact': {
         if (value === null || value === undefined) return lhs.wrap('', ' IS NULL')
         const rhs = this.prepValue(value instanceof Expression ? value : String(value), undefined)
@@ -886,7 +1004,7 @@ export class Scope implements CompileScope {
       case 'lt':
       case 'lte': {
         const op = { gt: '>', gte: '>=', lt: '<', lte: '<=' }[lookup]
-        return new Sql().append(lhs).append(` ${op} `).append(this.prepValue(value, field))
+        return new Sql().append(lhs).append(` ${op} `).append(rhs(value))
       }
       case 'in': {
         if (isQuerySetLike(value)) {
@@ -899,7 +1017,13 @@ export class Scope implements CompileScope {
         const items = [...((value as Iterable<unknown>) ?? [])].filter((v) => v !== null && v !== undefined)
         if (items.length === 0) return Sql.raw('1 = 0')
         const max = this.compiler.features?.maxQueryParams ?? 999
-        if (!pg && items.length > Math.min(50, max / 2) && !items.some((v) => v instanceof Expression)) {
+        if (
+          !pg &&
+          !numericValue &&
+          !integerValue &&
+          items.length > Math.min(50, max / 2) &&
+          !items.some((v) => v instanceof Expression)
+        ) {
           const raw = items.map((v) => this.rawValue(v, field))
           return new Sql()
             .append(lhs)
@@ -910,17 +1034,12 @@ export class Scope implements CompileScope {
         return new Sql()
           .append(lhs)
           .append(' IN (')
-          .append(Sql.join(items.map((v) => this.prepValue(v, field))))
+          .append(Sql.join(items.map((v) => rhs(v))))
           .append(')')
       }
       case 'range': {
         const [a, b] = value as [unknown, unknown]
-        return new Sql()
-          .append(lhs)
-          .append(' BETWEEN ')
-          .append(this.prepValue(a, field))
-          .append(' AND ')
-          .append(this.prepValue(b, field))
+        return new Sql().append(lhs).append(' BETWEEN ').append(rhs(a)).append(' AND ').append(rhs(b))
       }
       case 'isnull':
         return lhs.wrap('', value ? ' IS NULL' : ' IS NOT NULL')
@@ -1006,14 +1125,22 @@ export interface ModelPlan {
   fields: Array<{ field: Field<any, any>; alias: string }>
   deferred: string[]
   related: Array<{ name: string; reverse: boolean; plan: ModelPlan; pkAlias: string }>
-  annotations: Array<{ name: string; alias: string; expr: Expression }>
+  /** `raw`: the expression before `selectSql()` wrapped it (ORDER BY uses it: the select alias may be text). */
+  annotations: Array<{ name: string; alias: string; expr: Expression; raw?: Sql }>
 }
 
 export interface ValuesPlan {
   kind: 'values'
   mode: ValuesSpec['kind']
   /** `aliases`: several select columns read as one value (a composite primary key's tuple). */
-  columns: Array<{ key: string; alias: string; aliases?: string[]; convert: (v: unknown) => unknown }>
+  columns: Array<{
+    key: string
+    alias: string
+    aliases?: string[]
+    convert: (v: unknown) => unknown
+    /** The expression before `selectSql()` wrapped it, for ORDER BY. */
+    raw?: Sql
+  }>
 }
 
 export interface CompiledSelect {
@@ -1059,6 +1186,11 @@ export interface SelectOptions {
   noLimit?: boolean
   /** Select only this single column (subquery for `__in`). */
   singleColumn?: string
+  /**
+   * Select columns as stored, without `Field.selectSql()` (no `CAST(… AS TEXT)` for 64-bit integers on SQLite/D1):
+   * for subqueries whose columns an outer query aggregates or compares.
+   */
+  rawColumns?: boolean
 }
 
 /** Compile a SELECT for a QueryState. */
@@ -1093,6 +1225,12 @@ export function compileSelect(
   let selectHasAggregate = false
   let aliasN = 0
   const nextColAlias = (p: string) => `${p}${aliasN++}`
+  // What the driver reads: 64-bit integers as text on SQLite/D1 (exact), unless the caller wants stored values.
+  const outField = (f: Field<any, any>, col: Sql): Sql =>
+    opts.rawColumns ? col : f.selectSql(col, compiler.dialect)
+  const outExpr = (e: Expression, compiled: Sql): Sql =>
+    opts.rawColumns ? compiled : e.selectSql(compiled, scope)
+  const rawIfWrapped = (compiled: Sql, out: Sql): Sql | undefined => (out === compiled ? undefined : compiled)
 
   if (opts.singleColumn) {
     const r = scope.resolvePath(opts.singleColumn.split(LOOKUP_SEP), { allowMulti: true })
@@ -1128,15 +1266,27 @@ export function compileSelect(
         const expr = scope.findAnnotation(name)!
         const s = expr.compile(scope)
         if (s.containsAggregate) selectHasAggregate = true
-        select.push(new Sql().append(s).append(` AS ${ident(alias).chunks[0]}`))
-        columns.push({ key: name, alias, convert: (v) => expr.convertValue(v, scope) })
+        const out = outExpr(expr, s)
+        select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+        columns.push({
+          key: name,
+          alias,
+          convert: (v) => expr.convertValue(v, scope),
+          raw: rawIfWrapped(s, out),
+        })
         continue
       }
       const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
       if (r.kind === 'annotation') {
         const s = r.expr.compile(scope)
-        select.push(new Sql().append(s).append(` AS ${ident(alias).chunks[0]}`))
-        columns.push({ key: name, alias, convert: (v) => r.expr.convertValue(v, scope) })
+        const out = outExpr(r.expr, s)
+        select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+        columns.push({
+          key: name,
+          alias,
+          convert: (v) => r.expr.convertValue(v, scope),
+          raw: rawIfWrapped(s, out),
+        })
         continue
       }
       if (r.kind !== 'column') throw new FieldError(`Cannot select '${name}'.`)
@@ -1147,7 +1297,7 @@ export function compileSelect(
         const aliases = members.map((f) => {
           const a = nextColAlias('v')
           const colSql = scope.col(r.entry, f.column)
-          select.push(new Sql().append(colSql).append(` AS ${ident(a).chunks[0]}`))
+          select.push(new Sql().append(outField(f, colSql)).append(` AS ${ident(a).chunks[0]}`))
           groupByExprs.push(colSql)
           return a
         })
@@ -1175,7 +1325,7 @@ export function compileSelect(
         continue
       }
       const colSql = scope.col(r.entry, r.field.column)
-      select.push(new Sql().append(colSql).append(` AS ${ident(alias).chunks[0]}`))
+      select.push(new Sql().append(outField(r.field, colSql)).append(` AS ${ident(alias).chunks[0]}`))
       groupByExprs.push(colSql)
       const field = r.field
       columns.push({
@@ -1200,7 +1350,7 @@ export function compileSelect(
     const fields = load.map((field) => {
       const alias = nextColAlias('c')
       const colSql = scope.col(root, field.column)
-      select.push(new Sql().append(colSql).append(` AS ${ident(alias).chunks[0]}`))
+      select.push(new Sql().append(outField(field, colSql)).append(` AS ${ident(alias).chunks[0]}`))
       groupByExprs.push(colSql)
       return { field, alias }
     })
@@ -1242,7 +1392,7 @@ export function compileSelect(
           const relFields = target._meta.concreteFields.map((field) => {
             const alias = nextColAlias('c')
             const colSql = scope.col(entry, field.column)
-            select.push(new Sql().append(colSql).append(` AS ${ident(alias).chunks[0]}`))
+            select.push(new Sql().append(outField(field, colSql)).append(` AS ${ident(alias).chunks[0]}`))
             groupByExprs.push(colSql)
             return { field, alias }
           })
@@ -1270,8 +1420,9 @@ export function compileSelect(
       const alias = nextColAlias('a')
       const s = expr.compile(scope)
       if (s.containsAggregate) selectHasAggregate = true
-      select.push(new Sql().append(s).append(` AS ${ident(alias).chunks[0]}`))
-      modelPlan.annotations.push({ name, alias, expr })
+      const out = outExpr(expr, s)
+      select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+      modelPlan.annotations.push({ name, alias, expr, raw: rawIfWrapped(s, out) })
     }
     plan = modelPlan
   }
@@ -1336,11 +1487,13 @@ function compileOrderItem(scope: Scope, o: string | OrderBy, plan: ModelPlan | V
   const dir = desc ? ' DESC' : ' ASC'
   // Order by an annotation / values column through its select alias.
   if (plan.kind === 'model') {
+    // A select item wrapped for reading (text on SQLite/D1) is ordered by its expression, not its alias.
     const a = plan.annotations.find((x) => x.name === name)
-    if (a) return ident(a.alias).wrap('', dir + pgNulls(scope, desc, true))
+    if (a) return (a.raw ?? ident(a.alias)).wrap('', dir + pgNulls(scope, desc, true))
   } else {
     const c = plan.columns.find((x) => x.key === name)
-    if (c && scope.findAnnotation(name)) return ident(c.alias).wrap('', dir + pgNulls(scope, desc, true))
+    if (c && scope.findAnnotation(name))
+      return (c.raw ?? ident(c.alias)).wrap('', dir + pgNulls(scope, desc, true))
   }
   const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
   if (r.kind === 'annotation') return r.expr.compile(scope).wrap('', dir + pgNulls(scope, desc, true))
@@ -1426,14 +1579,27 @@ export function compileDatabaseDefault(field: Field<any, any>, dialect: Dialect,
     const s = scope ?? Scope.root(new Compiler(dialect), field.model, null)
     return d.compile(s).wrap('(', ')')
   }
-  return field.dbParam(d, dialect)
+  return field.dbSaveParam(d, dialect)
+}
+
+/** `RETURNING "a", CAST("b" AS TEXT) AS "b"`: columns read back after a write, keyed by column name. */
+export function compileReturning(fields: Field<any, any>[], dialect: Dialect): Sql {
+  return new Sql([' RETURNING ']).append(
+    Sql.join(
+      fields.map((f) => {
+        const col = ident(f.column)
+        const sel = f.selectSql(col, dialect)
+        return sel === col ? col : new Sql().append(sel).append(' AS ').append(col)
+      }),
+    ),
+  )
 }
 
 /** A value written by INSERT (or a plain UPDATE): NULL, a parameter, or the database default. */
 export function compileWriteValue(field: Field<any, any>, value: unknown, dialect: Dialect): Sql {
   if (value === null || value === undefined) return Sql.raw('NULL')
   if (value instanceof DatabaseDefault) return compileDatabaseDefault(field, dialect)
-  return field.dbParam(value, dialect)
+  return field.dbSaveParam(value, dialect)
 }
 
 /** `"col" = <value or expression>` for an UPDATE's SET list (also an upsert's DO UPDATE SET). */
@@ -1446,7 +1612,9 @@ export function compileAssignment(field: Field<any, any>, value: unknown, scope:
   else {
     const v = isModelInstance(value) && !(field instanceof ForeignKey) ? (value as BaseModel).pk : value
     rhs =
-      v === null || v === undefined ? Sql.raw('NULL') : field.dbParam(field.getPrepValue(v), scope.dialect)
+      v === null || v === undefined
+        ? Sql.raw('NULL')
+        : field.dbSaveParam(field.getPrepValue(v), scope.dialect)
   }
   return new Sql().append(ident(field.column)).append(' = ').append(rhs)
 }

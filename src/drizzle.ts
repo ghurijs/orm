@@ -33,8 +33,10 @@ function applyModifiers(col: any, field: Field<any, any>): any {
  */
 export function buildDrizzleColumn(field: Field<any, any>, dialect: Dialect): any {
   if (!field.concrete) return undefined
+  // A 64-bit key in mode 'bigint' / 'string' converts like every other field; drizzle's own integer columns round it.
+  const autoNumber = field.isAutoField && ((field as { mode?: string }).mode ?? 'number') === 'number'
   if (dialect === 'sqlite') {
-    if (field.isAutoField) return sqliteInteger(field.column).primaryKey({ autoIncrement: true })
+    if (autoNumber) return sqliteInteger(field.column).primaryKey({ autoIncrement: true })
     const ct = sqliteCustomType<{ data: any; driverData: any }>({
       dataType: () => field.dbType('sqlite') ?? 'text',
       toDriver: (v) => field.toDb(v, 'sqlite') as any,
@@ -42,7 +44,7 @@ export function buildDrizzleColumn(field: Field<any, any>, dialect: Dialect): an
     })
     return applyModifiers(ct(field.column), field)
   }
-  if (field.isAutoField) {
+  if (autoNumber) {
     const base =
       field.internalType === 'AutoField'
         ? pgInteger(field.column)

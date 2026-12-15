@@ -15,6 +15,12 @@ export class DatabaseError extends GhuriError {
   }
 }
 
+/**
+ * A value the database can't store or return exactly (Django's DataError): an integer beyond
+ * `Number.MAX_SAFE_INTEGER` in a `mode: 'number'` field, a decimal with more digits than SQLite keeps.
+ */
+export class DataError extends DatabaseError {}
+
 /** Unique / foreign key / not-null / check constraint violation. */
 export class IntegrityError extends DatabaseError {}
 

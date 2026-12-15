@@ -84,7 +84,8 @@ export function serializeFieldValue(_field: Field<any, any>, value: unknown): un
   if (value === null || value === undefined) return null
   if (value instanceof Date) return value.toISOString()
   if (value instanceof Uint8Array) return base64(value)
-  if (typeof value === 'bigint') return Number(value)
+  // Exact: a number while it is safe, the digit string beyond (loaddata reads either).
+  if (typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()
   return value
 }
 
@@ -135,9 +136,14 @@ async function throughPairs(conn: Connection, field: ManyToManyField): Promise<M
   const [srcName, tgtName] = field.throughFieldNames()
   const src = through._meta.getForwardField(srcName) as ForeignKey
   const tgt = through._meta.getForwardField(tgtName) as ForeignKey
-  const res = await conn.execute(
-    `SELECT ${quoteName(src.column)} AS s, ${quoteName(tgt.column)} AS t FROM ${quoteName(through._meta.dbTable)} ORDER BY ${quoteName(through._meta.pk.column)}`,
-  )
+  // Through the fields' selectSql(): keys to a 64-bit pk in mode 'bigint' / 'string' are read exactly on SQLite/D1.
+  const q = new Sql(['SELECT '])
+    .append(src.selectSql(ident(src.column), conn.dialect))
+    .append(' AS s, ')
+    .append(tgt.selectSql(ident(tgt.column), conn.dialect))
+    .append(` AS t FROM ${quoteName(through._meta.dbTable)} ORDER BY ${quoteName(through._meta.pk.column)}`)
+  const { sql, params } = q.render(conn.dialect)
+  const res = await conn.execute(sql, params)
   const map = new Map<unknown, unknown[]>()
   for (const r of res.rows) {
     const s = src.fromDb(r.s, conn.dialect)
@@ -171,9 +177,7 @@ function upsertStatement(
 ): { sql: string; params: unknown[] } {
   const meta = model._meta
   const cols = values.map(([f]) => ident(f.column))
-  const vals = values.map(([f, v]) =>
-    v === null || v === undefined ? Sql.raw('NULL') : f.dbParam(v, dialect),
-  )
+  const vals = values.map(([f, v]) => f.dbSaveParam(v, dialect))
   const q = new Sql(['INSERT INTO '])
     .append(ident(meta.dbTable))
     .append(' (')

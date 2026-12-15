@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+> **Upgrade check: 64-bit values above 2^53.** A `BigIntegerField`, `PositiveBigIntegerField` or `BigAutoField`
+> (including the implicit `id`) in the default `mode: 'number'` now raises `DataError` when a row holds a value
+> beyond `Number.MAX_SAFE_INTEGER` (9007199254740991), instead of silently returning a rounded number. Every read of
+> such a row fails: `get()`, `first()`, iteration, admin changelists (`count()` and `exists()` still work). Tables
+> with Snowflake ids, Twitter/Discord ids or other systems' 64-bit keys are the usual case. Fix: give the field
+> `mode: 'bigint'` (JS `bigint`) or `mode: 'string'`, or leave the column out with `defer()`/`only()`.
+
+- **Unbounded `DecimalField`**: `new DecimalField({ maxDigits: null, decimalPlaces: null })` is Postgres' plain
+  `numeric` (Django's `max_digits=None, decimal_places=None`), exact at any size in filters, ordering, `Sum` and
+  `Avg`; `decimal` on SQLite/D1. Leaving both options out still means `numeric(20, 2)`. `makemigrations` detects
+  bounded ↔ unbounded changes.
+- **64-bit integer modes**: `BigIntegerField`, `PositiveBigIntegerField` and `BigAutoField` take
+  `mode: 'number' | 'bigint' | 'string'`, and the value type follows it. `'bigint'` and `'string'` are exact over the
+  whole 64-bit range on SQLite, D1 and Postgres (keys, foreign keys, many-to-many, filters, ordering, aggregates,
+  annotations, `values()`, bulk writes, upserts, fixtures); `toJSON()` writes a `bigint` as its digit string.
+- **`DataError`** (Django's name) instead of silent rounding: in the default `mode: 'number'`, reading or writing a
+  64-bit value beyond `Number.MAX_SAFE_INTEGER` (see the upgrade check above); on SQLite/D1, saving a decimal with
+  more than 15 significant digits (lookups compare such values without raising).
+- Decimals: values are saved rounded to `decimalPlaces` on their digits (half away from zero, as Postgres) instead of
+  through `Number#toFixed`, which lost digits on large values and rounded `2.675` down; lookup values are compared
+  as given, not rounded (as Django 4.2+); JS numbers count with their 15 real digits (`1.1 * 1.1` is `'1.21'`);
+  strings are normalised (`'007.50'` → `'7.50'`) and may use exponents (`'1e-7'`); `NaN` and `Infinity` are rejected.
+- `DecimalValidator` follows Django: trailing zeros count as decimal places (`'1.500'` has 3), singular messages.
+- Arithmetic follows Django's output types: an integer combined with a float is a float, with a decimal a decimal.
+  On SQLite/D1 a division involving a decimal is done in REAL, so whole decimals (stored as INTEGER there) aren't
+  truncated (`13.00 / qty`).
+- Integer lookups with values outside the column's range compare instead of raising (Django 5's overflow lookups):
+  `exact` and `gt` above the range match nothing, `lt` above it matches every non-null row, `in` drops such values.
+  Saving such a value, or a `bigint` literal outside the 64-bit range in an expression, raises `DataError`.
+- fix: on SQLite/D1, integer literals next to integer columns (`F('n').sub(1)`) are bound as integers; drivers bound
+  them as floats, which turned large 64-bit values into rounded floats. Next to decimals and floats they stay REAL,
+  so decimal division isn't truncated.
+- fix: `filter({ x: qs.valuesList('y', { flat: true }) })` (a scalar subquery) was a syntax error.
+- fix: on SQLite/D1, filtering on a decimal annotation that is an expression (`F('total').div(F('qty'))`,
+  `F('price').add(1)`, `Sum('price')` in HAVING) matched nothing: the value was compared as text with a number. It
+  is now compared as a number. Likewise a 64-bit value beyond 2^53 compared with an integer expression
+  (`F('views').sub(1)`) is compared as an integer.
+- Integer lookups with a fractional bound follow Django 5 (`gt`/`lte` round down, `gte`/`lt` round up, `exact` matches
+  nothing, `in` drops it); Postgres refused such a bound before.
+- Drizzle queries (`getDrizzle()`, `Model.table()`) convert 64-bit fields and keys by their `mode`. On SQLite and D1, whose
+  drivers hand drizzle a rounded number beyond 2^53, reading such a value raises `DataError` instead of returning it.
+- fix: `Min`/`MaxValueValidator` compare 64-bit values exactly; fixtures no longer round a `bigint`.
+
 ## 0.1.0-alpha.13
 
 - **Fix:** `values('createdAt__date').annotate({ n: Count('id') })` (and `__year`, `__month`, …) grouped by the raw column,

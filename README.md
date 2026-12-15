@@ -535,7 +535,10 @@ Post.objects.filter(...).toSQL()                     // { sql, params }
 - `inBulk()` returns a `Map`; `delete()` returns `[total, perModel]`.
 - Default reverse accessor `postSet` (camelCase) and lookup name `post`.
 - Filters on multi-valued relations use `EXISTS` (no duplicate rows, `distinct()` rarely needed).
-- `DecimalField` values are strings; SQLite stores them with NUMERIC affinity (≤ 15 significant digits).
+- `DecimalField` values are strings; SQLite and D1 keep 15 significant digits and refuse more with `DataError`.
+  `{ maxDigits: null, decimalPlaces: null }` is an unbounded `numeric` on Postgres.
+- `BigIntegerField`, `PositiveBigIntegerField` and `BigAutoField` take `mode: 'number' | 'bigint' | 'string'`. The default
+  raises `DataError` for values beyond `Number.MAX_SAFE_INTEGER`; the others are exact over 64 bits.
 - `DurationField` is milliseconds (number).
 - Migrations: `RunCode` instead of `RunPython`; the one-off default is stored on the operation
   (`oneOffDefault`) instead of `preserve_default=False`; index names are always explicit in migration files;

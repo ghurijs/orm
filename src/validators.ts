@@ -38,11 +38,31 @@ export abstract class BaseValidator {
   }
 }
 
+/** -1, 0 or 1; exact for bigints and integer strings (64-bit values), numeric otherwise. */
+function compareNumeric(a: unknown, b: unknown): number {
+  if (typeof a === 'bigint' || typeof b === 'bigint') {
+    const big = (v: unknown) =>
+      typeof v === 'bigint'
+        ? v
+        : typeof v === 'number' && Number.isInteger(v)
+          ? BigInt(v)
+          : typeof v === 'string' && /^[-+]?\d+$/.test(v.trim())
+            ? BigInt(v.trim())
+            : null
+    const x = big(a)
+    const y = big(b)
+    if (x !== null && y !== null) return x < y ? -1 : x > y ? 1 : 0
+  }
+  const x = Number(a)
+  const y = Number(b)
+  return x < y ? -1 : x > y ? 1 : 0
+}
+
 export class MaxValueValidator extends BaseValidator {
   readonly code = 'max_value'
   message = 'Ensure this value is less than or equal to %(limitValue)s.'
   protected compare(a: any, b: any): boolean {
-    return Number(a) > Number(b)
+    return compareNumeric(a, b) > 0
   }
 }
 
@@ -50,7 +70,7 @@ export class MinValueValidator extends BaseValidator {
   readonly code = 'min_value'
   message = 'Ensure this value is greater than or equal to %(limitValue)s.'
   protected compare(a: any, b: any): boolean {
-    return Number(a) < Number(b)
+    return compareNumeric(a, b) < 0
   }
 }
 
@@ -223,27 +243,44 @@ export class DecimalValidator {
     if (!/^\d*(\.\d*)?$/.test(s) || s === '' || s === '.') {
       throw new ValidationError('Enter a number.', { code: 'invalid' })
     }
+    // Django's DecimalValidator, on the digits of Decimal(value).as_tuple(): trailing zeros count ('1.500' has 3
+    // decimal places), leading zeros don't.
     const [intPart, frac = ''] = s.split('.')
-    const whole = intPart.replace(/^0+/, '')
-    const decimals = frac.replace(/0+$/, '').length
-    const digits = whole.length + decimals
+    const tuple = (intPart + frac).replace(/^0+/, '') || '0'
+    const exponent = -frac.length
+    let digits: number
+    let decimals: number
+    if (exponent >= 0) {
+      digits = tuple.length + (tuple !== '0' ? exponent : 0)
+      decimals = 0
+    } else if (-exponent > tuple.length) {
+      digits = decimals = -exponent
+    } else {
+      digits = tuple.length
+      decimals = -exponent
+    }
+    const whole = digits - decimals
+    const plural = (n: number, one: string, many: string) => (n === 1 ? one : many)
     if (this.maxDigits !== undefined && digits > this.maxDigits) {
-      throw new ValidationError(`Ensure that there are no more than ${this.maxDigits} digits in total.`, {
-        code: 'max_digits',
-      })
+      throw new ValidationError(
+        `Ensure that there are no more than ${this.maxDigits} ${plural(this.maxDigits, 'digit', 'digits')} in total.`,
+        { code: 'max_digits' },
+      )
     }
     if (this.decimalPlaces !== undefined && decimals > this.decimalPlaces) {
-      throw new ValidationError(`Ensure that there are no more than ${this.decimalPlaces} decimal places.`, {
-        code: 'max_decimal_places',
-      })
+      throw new ValidationError(
+        `Ensure that there are no more than ${this.decimalPlaces} ${plural(this.decimalPlaces, 'decimal place', 'decimal places')}.`,
+        { code: 'max_decimal_places' },
+      )
     }
     if (
       this.maxDigits !== undefined &&
       this.decimalPlaces !== undefined &&
-      whole.length > this.maxDigits - this.decimalPlaces
+      whole > this.maxDigits - this.decimalPlaces
     ) {
+      const n = this.maxDigits - this.decimalPlaces
       throw new ValidationError(
-        `Ensure that there are no more than ${this.maxDigits - this.decimalPlaces} digits before the decimal point.`,
+        `Ensure that there are no more than ${n} ${plural(n, 'digit', 'digits')} before the decimal point.`,
         { code: 'max_whole_digits' },
       )
     }

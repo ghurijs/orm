@@ -20,6 +20,7 @@ export type { Connection, DatabaseConfig, DatabaseFeatures, Dialect, ExecuteResu
 export { getSchema, getTable } from './drizzle'
 export {
   DatabaseError,
+  DataError,
   FieldDoesNotExist,
   FieldError,
   IntegrityError,

@@ -254,6 +254,23 @@ export abstract class Field<T = unknown, O extends FieldOptions = FieldOptions> 
     return value
   }
 
+  /**
+   * The column as it is selected (and returned by `RETURNING`): `CAST("col" AS TEXT)` where the driver would lose
+   * precision (big integers in `mode: 'bigint'` / `'string'` on SQLite and D1).
+   */
+  selectSql(column: Sql, _dialect: Dialect): Sql {
+    return column
+  }
+
+  /**
+   * Placeholder SQL for a value being saved (INSERT / UPDATE; Django's `get_db_prep_save`). The same as
+   * `dbParam()` except where saving adjusts or refuses a value a lookup would compare as given (`DecimalField`
+   * rounds to `decimalPlaces`, and refuses digits SQLite can't keep).
+   */
+  dbSaveParam(value: unknown, dialect: Dialect): Sql {
+    return value === null || value === undefined ? Sql.raw('NULL') : this.dbParam(value, dialect)
+  }
+
   /** Placeholder SQL for a value of this field (JSONField casts on PostgreSQL). */
   dbParam(value: unknown, dialect: Dialect): Sql {
     return Sql.param(this.toDb(value as T, dialect))
@@ -449,7 +466,8 @@ export const DB_TYPES: Record<Dialect, Record<string, TypeSpec>> = {
     PositiveBigIntegerField: 'bigint',
     PositiveSmallIntegerField: 'smallint',
     FloatField: 'real',
-    DecimalField: (f: any) => `decimal(${f.maxDigits ?? 20}, ${f.decimalPlaces ?? 2})`,
+    DecimalField: (f: any) =>
+      f.unbounded ? 'decimal' : `decimal(${f.maxDigits ?? 20}, ${f.decimalPlaces ?? 2})`,
     BooleanField: 'integer',
     DateField: 'text',
     DateTimeField: 'text',
@@ -476,7 +494,8 @@ export const DB_TYPES: Record<Dialect, Record<string, TypeSpec>> = {
     PositiveBigIntegerField: 'bigint',
     PositiveSmallIntegerField: 'smallint',
     FloatField: 'double precision',
-    DecimalField: (f: any) => `numeric(${f.maxDigits ?? 20}, ${f.decimalPlaces ?? 2})`,
+    DecimalField: (f: any) =>
+      f.unbounded ? 'numeric' : `numeric(${f.maxDigits ?? 20}, ${f.decimalPlaces ?? 2})`,
     BooleanField: 'boolean',
     DateField: 'date',
     DateTimeField: 'timestamp with time zone',

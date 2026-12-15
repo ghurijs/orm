@@ -43,7 +43,7 @@ export interface PGliteOptions {
   dataDir?: string
 }
 
-/** Create a PGlite instance with Ghuri's type parsers (int8 → number). */
+/** Create a PGlite instance with Ghuri's type parsers (int8 → number while exact, else the digit string). */
 export async function openPGlite(opts: PGliteOptions = {}): Promise<PGliteConnection> {
   // A directory on disk (not `memory://`, `idb://`, `opfs-ahp://`): create it like Postgres' initdb would.
   if (
@@ -55,7 +55,14 @@ export async function openPGlite(opts: PGliteOptions = {}): Promise<PGliteConnec
     const { mkdir } = await import('node:fs/promises')
     await mkdir(opts.dataDir, { recursive: true })
   }
-  const pg = new PGlite(opts.dataDir, { parsers: { [types.INT8]: (v: string) => Number(v) } })
+  const pg = new PGlite(opts.dataDir, {
+    parsers: {
+      [types.INT8]: (v: string) => {
+        const n = Number(v)
+        return Number.isSafeInteger(n) ? n : v
+      },
+    },
+  })
   await pg.waitReady
   return new PGliteConnection(pg)
 }

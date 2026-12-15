@@ -20,12 +20,18 @@ const PG_FEATURES: DatabaseFeatures = {
   supportsRegex: true,
 }
 
-/** int8 → number (ids, counts). numeric stays a string (DecimalField). */
+/**
+ * int8 → number (ids, counts) while it is exact; beyond `Number.MAX_SAFE_INTEGER` the digit string, which 64-bit
+ * fields convert by their `mode` (and refuse in `'number'` mode). numeric stays a string (DecimalField).
+ */
 const BIGINT_AS_NUMBER = {
   to: 20,
   from: [20],
   serialize: (x: unknown) => String(x),
-  parse: (x: string) => Number(x),
+  parse: (x: string) => {
+    const n = Number(x)
+    return Number.isSafeInteger(n) ? n : x
+  },
 }
 
 /** Connection over postgres.js (`sql` is either the pool or a transaction-scoped `sql`). */

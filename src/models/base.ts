@@ -10,7 +10,7 @@ import { type Field, isEmptyValue } from '../fields/base'
 import { CompositePrimaryKey } from '../fields/composite'
 import { ForeignKey, invalidRelatedError, type ManyToManyField, RelatedField } from '../fields/related'
 import { BigAutoField } from '../fields/scalar'
-import { compileWriteValue } from '../query/compiler'
+import { compileReturning, compileWriteValue } from '../query/compiler'
 import { isDatabaseDefault } from '../query/expressions'
 import { isPkSet, pkEquals, pkMatch } from '../query/pk'
 import { type Dialect, ident, Sql } from '../query/sql'
@@ -202,7 +202,7 @@ export class BaseModel {
           .append(Sql.join(sets))
           .append(' WHERE ')
           .append(pkMatch(meta, pkVal, d))
-        if (returning.length) q.append(' RETURNING ').append(Sql.join(returning.map((f) => ident(f.column))))
+        if (returning.length) q.append(compileReturning(returning, d))
         const { sql, params } = q.render(d)
         const res = await conn.execute(sql, params)
         updated = returning.length ? res.rows.length > 0 : (res.rowsAffected ?? 0) > 0
@@ -242,7 +242,7 @@ export class BaseModel {
       if (cols.length)
         q.append(' (').append(Sql.join(cols)).append(') VALUES (').append(Sql.join(vals)).append(')')
       else q.append(' DEFAULT VALUES')
-      if (returning.length) q.append(' RETURNING ').append(Sql.join(returning.map((f) => ident(f.column))))
+      if (returning.length) q.append(compileReturning(returning, d))
       const { sql, params } = q.render(d)
       const res = await conn.execute(sql, params)
       const row = res.rows[0]
@@ -434,15 +434,19 @@ export class BaseModel {
 
   // ---- misc -------------------------------------------------------------------------------------
 
-  /** Plain object of field values (FKs as `${name}Id`) plus annotations. */
+  /**
+   * Plain object of field values (FKs as `${name}Id`) plus annotations. JSON-safe: a `bigint` (64-bit fields in
+   * `mode: 'bigint'`) becomes its decimal string, since `JSON.stringify` can't write one.
+   */
   toJSON(): Record<string, unknown> {
     const meta = (this.constructor as ModelClass)._meta
     const out: Record<string, unknown> = {}
+    const json = (v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
     for (const f of meta.concreteFields) {
       if (this._state.deferred.has(f.attname)) continue
-      out[f.attname] = (this as any)[f.attname]
+      out[f.attname] = json((this as any)[f.attname])
     }
-    for (const a of this._state.annotations) out[a] = (this as any)[a]
+    for (const a of this._state.annotations) out[a] = json((this as any)[a])
     return out
   }
 
@@ -768,9 +772,11 @@ type TargetOf<F> = F extends { __target: infer M }
   : BaseModel
 type PkFromFields<FF> = {
   [K in keyof FF]: FF[K] extends { __value: infer T; __options: infer O }
-    ? O extends { primaryKey: true }
+    ? FF[K] extends { __auto: true }
       ? T
-      : never
+      : O extends { primaryKey: true }
+        ? T
+        : never
     : never
 }[keyof FF]
 /** Primary key type of a FK target, read from the target's static field map (number for implicit ids). */
@@ -785,11 +791,13 @@ type FKKeys<F> = { [K in keyof F]: F[K] extends ForeignKey<any, any> ? K : never
 type M2MKeys<F> = { [K in keyof F]: F[K] extends ManyToManyField<any, any> ? K : never }[keyof F]
 type PlainKeys<F> = Exclude<keyof F, FKKeys<F> | M2MKeys<F>>
 type HasPk<F> = true extends {
-  [K in keyof F]: F[K] extends { __options: infer O }
-    ? O extends { primaryKey: true }
-      ? true
+  [K in keyof F]: F[K] extends { __auto: true }
+    ? true
+    : F[K] extends { __options: infer O }
+      ? O extends { primaryKey: true }
+        ? true
+        : false
       : false
-    : false
 }[keyof F]
   ? true
   : false
