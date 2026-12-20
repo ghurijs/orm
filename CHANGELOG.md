@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.17
 
 > **Upgrade check: plain annotations in grouped queries.** On SQLite and D1, a `values(...)` query with an aggregate
 > now returns one row per value of every plain annotation it selects. Before, those annotations were left out of
