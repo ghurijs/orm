@@ -15,12 +15,12 @@ import {
   compileWriteValue,
   emptyState,
   isSliced,
-  type ModelPlan,
   type OnConflictSpec,
   type QueryState,
   readModelRow,
   readValuesRow,
   Scope,
+  type ValuesSpec,
 } from './compiler'
 import {
   Aggregate,
@@ -459,8 +459,15 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         typeof e.source === 'string' &&
         state.annotations.some(([n, a]) => n === e.source && a.containsAggregate),
     )
-    const wrap =
+    let wrap =
       state.distinct || isSliced(state) || grouping || refsAggregateAnnotation || state.values !== null
+    if (!wrap && state.annotations.some(([, a]) => a.containsAggregate)) {
+      // A filter on an aggregate (HAVING) is applied per object, before aggregating.
+      const probe = Scope.root(new Compiler(conn.dialect, conn.features), this.model)
+      probe.aggregateJoins = true
+      for (const [n, a] of state.annotations) probe.annotations.set(n, a)
+      wrap = state.where.some((q) => probe.compileQ(q).containsAggregate)
+    }
     let query: Sql
     let scope: Scope
     if (!wrap) {
@@ -490,36 +497,51 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
         )
     } else {
       // Aggregate over a subquery of this queryset's rows.
-      const innerState: QueryState = { ...state, values: null, prefetch: [], selectRelated: null }
-      // Stored values (no text casts): the outer aggregate compares and sums them.
-      const inner = compileSelect(innerState, compiler, { noOrdering: !isSliced(state), rawColumns: true })
-      const plan = inner.plan as ModelPlan
-      scope = inner.scope
-      const cols = entries.map(([, e], i) => {
+      const meta = this.model._meta
+      const sources = entries.map(([, e]) => {
         if (!(e instanceof Aggregate) || typeof e.source !== 'string') {
           throw new FieldError(
             'Only simple aggregates (Count/Sum/Avg/Min/Max of a field or annotation) are supported here.',
           )
         }
+        return e.source
+      })
+      const values = this.valuesToAggregate(sources.filter((s) => s !== '*'))
+      const innerState: QueryState = { ...state, values, prefetch: [], selectRelated: null }
+      // Stored values (no text casts): the outer aggregate compares and sums them.
+      const inner = compileSelect(innerState, compiler, { noOrdering: !isSliced(state), rawColumns: true })
+      const plan = inner.plan
+      const selected =
+        plan.kind === 'values'
+          ? plan.columns
+          : [
+              ...plan.annotations.map((a) => ({ key: a.name, alias: a.alias })),
+              ...plan.fields.map((f) => ({ key: f.field.name, alias: f.alias })),
+            ]
+      const aliasOf = (name: string) =>
+        selected.find((c) => this.canonicalName(c.key) === this.canonicalName(name))?.alias
+      scope = inner.scope
+      const innerScope = scope
+      const cols = entries.map(([, expr], i) => {
+        const e = expr as Aggregate
         let ref = '*'
         if (e.source !== '*') {
           const src = e.source as string
-          const ann = plan.annotations.find((a) => a.name === src)
-          const meta = this.model._meta
-          let fld = plan.fields.find(
-            (f) => f.field.name === src || f.field.attname === src || (src === 'pk' && f.field.primaryKey),
-          )
-          if (!fld && src === 'pk' && meta.isCompositePk) {
+          let alias = aliasOf(src)
+          if (src === 'pk' && meta.isCompositePk) {
             // Count('pk') counts the first member; other aggregates of a composite key raise.
             if (e.fn !== 'COUNT') {
               const name = e.fn.charAt(0) + e.fn.slice(1).toLowerCase()
               throw new TypeError(`${name} expression does not support composite primary keys.`)
             }
             if (e.distinct) throw new TypeError("COUNT(DISTINCT) doesn't support composite primary keys")
-            fld = plan.fields.find((f) => f.field === meta.pkFields[0])
+            alias ??= aliasOf(meta.pkFields[0].name)
           }
-          const alias = ann?.alias ?? fld?.alias
-          if (!alias)
+          // `createdAt__date` can be counted; its other aggregates have no output type (as without values()).
+          const transformed =
+            e.fn !== 'COUNT' &&
+            innerScope.resolvePath(src.split(LOOKUP_SEP), { allowMulti: true }).rest.length > 0
+          if (!alias || transformed)
             throw new FieldError(`Cannot aggregate over '${src}' on a sliced/distinct/grouped queryset.`)
           ref = `"agg_sub"."${alias}"`
         }
@@ -539,6 +561,40 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
       out[name] = e.convertValue(row[`x${i}`], scope)
     })
     return out as any
+  }
+
+  /** One name per model field (`author`, `authorId` → `author`; `pk` → `id`); other names as they are. */
+  private canonicalName(name: string): string {
+    return this.model._meta.getForwardField(name)?.name ?? name
+  }
+
+  /**
+   * The columns of the subquery that `aggregate()` reads, when they decide its rows: the groups and their aggregates
+   * of a grouped query, or what a `distinct()` query selects. `null` (every field) otherwise.
+   */
+  private valuesToAggregate(sources: string[]): ValuesSpec | null {
+    const { values, groupBy, annotations, distinct } = this.state
+    const aggregates = annotations.filter(([, e]) => e.containsAggregate).map(([n]) => n)
+    const grouping = groupBy !== null && aggregates.length > 0
+    if (!values || !(grouping || distinct)) return null
+    if (grouping && groupBy.length) {
+      const known = new Set([...groupBy, ...aggregates].map((n) => this.canonicalName(n)))
+      const unknown = sources.find((s) => !known.has(this.canonicalName(s)))
+      if (unknown !== undefined)
+        throw new FieldError(
+          `Cannot aggregate over '${unknown}' on a grouped queryset: the groups only have ${[...known].join(', ')}.`,
+        )
+    }
+    if (distinct) {
+      return values.fields.length
+        ? { ...values, fields: [...new Set([...values.fields, ...sources])] }
+        : values
+    }
+    return {
+      kind: 'dict',
+      fields: groupBy!.length ? [...new Set([...groupBy!, ...aggregates])] : [],
+      annotationStart: annotations.length,
+    }
   }
 
   // ---- writes -----------------------------------------------------------------------------------

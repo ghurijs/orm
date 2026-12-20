@@ -90,6 +90,8 @@ export interface PathEntry {
   alias: string | null
   model: ModelClass
   scope: Scope
+  /** At most one row per row of the root table (the root itself, foreign keys, one-to-ones). */
+  single?: boolean
 }
 
 type Resolved =
@@ -250,7 +252,7 @@ export class Scope implements CompileScope {
   /** Upsert `DO UPDATE` mode: `Excluded()` may be compiled. */
   allowExcluded = false
   /**
-   * Annotations a grouped query groups by. Each is compiled once and its parameters are shared: Postgres only sees
+   * Annotations the query groups by. Each is compiled once and its parameters are shared: Postgres only sees
    * the GROUP BY expression in SELECT, HAVING and ORDER BY when the placeholders are the same too.
    */
   groupedAnnotations: ReadonlySet<string> = new Set()
@@ -264,7 +266,7 @@ export class Scope implements CompileScope {
   /** A root scope for `model` with base alias. */
   static root(compiler: Compiler, model: ModelClass, alias: string | null = compiler.nextAlias()): Scope {
     const s = new Scope(compiler)
-    s.paths.set('', { alias, model, scope: s })
+    s.paths.set('', { alias, model, scope: s, single: true })
     return s
   }
 
@@ -346,7 +348,7 @@ export class Scope implements CompileScope {
     owner.joins.push(
       sql`LEFT JOIN ${ident(target._meta.dbTable)} AS ${ident(alias)} ON ${ident(alias, fk.targetField.column)} = ${this.col(entry, fk.column)}`,
     )
-    const e: PathEntry = { alias, model: target, scope: owner }
+    const e: PathEntry = { alias, model: target, scope: owner, single: entry.single }
     owner.paths.set(key, e)
     return e
   }
@@ -361,7 +363,8 @@ export class Scope implements CompileScope {
     owner.joins.push(
       sql`LEFT JOIN ${ident(rel.relatedModel._meta.dbTable)} AS ${ident(alias)} ON ${ident(alias, fk.column)} = ${this.col(entry, fk.targetField.column)}`,
     )
-    const e: PathEntry = { alias, model: rel.relatedModel, scope: owner }
+    const single = entry.single && rel.oneToOne
+    const e: PathEntry = { alias, model: rel.relatedModel, scope: owner, single }
     owner.paths.set(key, e)
     return e
   }
@@ -1234,6 +1237,11 @@ export function compileSelect(
   if (grouping) {
     scope.aggregateJoins = true
     scope.groupedAnnotations = new Set(groupNames.filter((n) => scope.annotations.has(n)))
+  } else if (state.annotations.some(([, e]) => e.containsAggregate)) {
+    // An aggregate added before (or without) values() is computed per object: see groupByObject().
+    scope.groupedAnnotations = new Set(
+      state.annotations.filter(([, e]) => !e.containsAggregate).map(([n]) => n),
+    )
   }
 
   // WHERE / HAVING
@@ -1251,7 +1259,6 @@ export function compileSelect(
   const select: Sql[] = []
   let plan: ModelPlan | ValuesPlan
   const groupByExprs: Sql[] = []
-  let selectHasAggregate = false
   let aliasN = 0
   const nextColAlias = (p: string) => `${p}${aliasN++}`
   // What the driver reads: 64-bit integers as text on SQLite/D1 (exact), unless the caller wants stored values.
@@ -1262,17 +1269,35 @@ export function compileSelect(
   const rawIfWrapped = (compiled: Sql, out: Sql): Sql | undefined => (out === compiled ? undefined : compiled)
   // 1-based select positions of annotations that are selected as they are (not wrapped for reading).
   const annotationPositions = new Map<string, number>()
+  const groupByAnnotation = (name: string, expr: Expression): void => {
+    const s = scope.compileAnnotation(name, expr)
+    if (s.containsAggregate) return
+    // By position when selected: a constant (`'x'`, `1`) can't be grouped by its own SQL.
+    const position = annotationPositions.get(name)
+    groupByExprs.push(position ? Sql.raw(String(position)) : s)
+  }
   const groupByNames = (): void => {
     groupByExprs.length = 0
     for (const name of groupNames) {
       const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
       if (r.kind === 'column') groupByExprs.push(...scope.valueCols(r.entry, r.field, r.rest, name))
-      if (r.kind !== 'annotation') continue
-      const s = scope.compileAnnotation(r.name, r.expr)
-      if (s.containsAggregate) continue
-      // By position when selected: a constant (`'x'`, `1`) can't be grouped by its own SQL.
-      const position = annotationPositions.get(r.name)
-      groupByExprs.push(position ? Sql.raw(String(position)) : s)
+      if (r.kind === 'annotation') groupByAnnotation(r.name, r.expr)
+    }
+  }
+  /**
+   * One group per object, for aggregates that were not added after values() (Django groups by every column of the
+   * model then): the selected columns, the plain annotations, and the primary key of the table and of each object
+   * joined to it, so any of their columns can be used in HAVING and ORDER BY on Postgres too.
+   */
+  const groupByObject = (): void => {
+    for (const name of scope.groupedAnnotations) groupByAnnotation(name, scope.annotations.get(name)!)
+    const grouped = new Set(groupByExprs.map((g) => (g.chunks.length === 1 ? g.chunks[0] : undefined)))
+    for (const entry of scope.paths.values()) {
+      if (!entry.single) continue
+      for (const f of entry.model._meta.pkFields) {
+        const col = scope.col(entry, f.column)
+        if (!grouped.has(col.chunks[0])) groupByExprs.push(col)
+      }
     }
   }
 
@@ -1282,9 +1307,11 @@ export function compileSelect(
     if (r.kind === 'annotation') {
       select.push(scope.compileAnnotation(r.name, r.expr))
       annotationPositions.set(r.name, select.length)
-    } else if (r.kind === 'column')
-      select.push(...scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn))
-    else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
+    } else if (r.kind === 'column') {
+      const cols = scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn)
+      select.push(...cols)
+      groupByExprs.push(...cols)
+    } else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
     plan = { kind: 'values', mode: 'flat', columns: [] }
     if (grouping) groupByNames() // values('x').annotate(...) used as subquery
   } else if (state.values) {
@@ -1306,7 +1333,6 @@ export function compileSelect(
       if (annotationNames.has(name) && !meta.findField(name)) {
         const expr = scope.findAnnotation(name)!
         const s = scope.compileAnnotation(name, expr)
-        if (s.containsAggregate) selectHasAggregate = true
         const out = outExpr(expr, s)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
         if (out === s) annotationPositions.set(name, select.length)
@@ -1452,10 +1478,10 @@ export function compileSelect(
     }
     for (const [name, expr] of state.annotations) {
       const alias = nextColAlias('a')
-      const s = expr.compile(scope)
-      if (s.containsAggregate) selectHasAggregate = true
+      const s = scope.compileAnnotation(name, expr)
       const out = outExpr(expr, s)
       select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+      if (out === s) annotationPositions.set(name, select.length)
       modelPlan.annotations.push({ name, alias, expr, raw: rawIfWrapped(s, out) })
     }
     plan = modelPlan
@@ -1469,6 +1495,9 @@ export function compileSelect(
     }
   }
 
+  const aggregated = [...select, ...having, ...orderParts].some((s) => s.containsAggregate)
+  if (aggregated && !grouping) groupByObject()
+
   const out = new Sql([state.distinct ? 'SELECT DISTINCT ' : 'SELECT '])
   out.append(Sql.join(select))
   out.append(' FROM ').append(ident(meta.dbTable)).append(' AS ').append(ident(root.alias!))
@@ -1480,8 +1509,7 @@ export function compileSelect(
         ' AND ',
       ),
     )
-  const needsGroup = grouping || (selectHasAggregate && groupByExprs.length > 0) || having.length > 0
-  if (needsGroup && groupByExprs.length) out.append(' GROUP BY ').append(Sql.join(groupByExprs))
+  if ((grouping || aggregated) && groupByExprs.length) out.append(' GROUP BY ').append(Sql.join(groupByExprs))
   if (having.length) out.append(' HAVING ').append(Sql.join(having, ' AND '))
   if (orderParts.length) out.append(' ORDER BY ').append(Sql.join(orderParts))
   if (!opts.noLimit) appendLimit(out, state, compiler.dialect)

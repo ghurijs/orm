@@ -6,6 +6,15 @@
 > now returns one row per value of every plain annotation it selects. Before, those annotations were left out of
 > `GROUP BY`, so the rows were merged and the annotation's value was an arbitrary one. Queries that also ran on
 > Postgres give the same rows as before.
+>
+> **Upgrade check: aggregates added before `values()`.** `annotate({ n: Count('id') }).values('published', 'n')` now
+> gives one row per object on every database, as in Django. SQLite and D1 grouped it by the selected fields. For one
+> row per value, put `values()` first: `values('published').annotate({ n: Count('id') })`.
+>
+> **Upgrade check: `aggregate()` on a grouped query** works on the groups.
+> `values('published').annotate({ n: Count('id') }).aggregate({ m: Max('n') })` used one group per object, so `m` was
+> always 1. Aggregating a field that is not part of the groups (`Sum('views')` there) raises `FieldError`; drop the
+> grouping or aggregate its annotations.
 
 - **`GROUP BY` for annotations used in `values()`**:
   `Order.objects.annotate({ day: … }).values('day').annotate({ n: Count('id') })` groups by the expression, as in
@@ -13,6 +22,13 @@
   an error. Works with bound parameters, together with fields, in `orderBy()`, `filter()`, `count()` and as a value
   subquery. Plain annotations added after `values()` are grouped by too.
 - `exists()` on a grouped query no longer fails on Postgres.
+- **`aggregate()` after `values()`** reads the grouped rows, joined groups included, and after
+  `values('a').distinct()` the distinct rows (it counted every row).
+- **Aggregates added before (or without) `values()`** are computed per object in every query: `values()` with only
+  annotations, ordering or filtering by an aggregate that is not selected, `exists()`, value subqueries, `update()`
+  and `delete()`. These gave one merged row or raised an error. On Postgres, annotations, ordering and filters through
+  a foreign key work in those queries too.
+- `aggregate()` works on a queryset filtered by an aggregate annotation.
 
 ## 0.1.0-alpha.16
 
