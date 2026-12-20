@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+> **Upgrade check: plain annotations in grouped queries.** On SQLite and D1, a `values(...)` query with an aggregate
+> now returns one row per value of every plain annotation it selects. Before, those annotations were left out of
+> `GROUP BY`, so the rows were merged and the annotation's value was an arbitrary one. Queries that also ran on
+> Postgres give the same rows as before.
+
+- **`GROUP BY` for annotations used in `values()`**:
+  `Order.objects.annotate({ day: … }).values('day').annotate({ n: Count('id') })` groups by the expression, as in
+  Django. It had no `GROUP BY`: SQLite and D1 silently returned one row with the total of everything, Postgres raised
+  an error. Works with bound parameters, together with fields, in `orderBy()`, `filter()`, `count()` and as a value
+  subquery. Plain annotations added after `values()` are grouped by too.
+- `exists()` on a grouped query no longer fails on Postgres.
+
 ## 0.1.0-alpha.16
 
 > **Upgrade check: the same errors on every database.** Two mistakes that only failed on Postgres now fail on SQLite

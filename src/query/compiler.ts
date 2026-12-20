@@ -249,6 +249,12 @@ export class Scope implements CompileScope {
   noJoins = false
   /** Upsert `DO UPDATE` mode: `Excluded()` may be compiled. */
   allowExcluded = false
+  /**
+   * Annotations a grouped query groups by. Each is compiled once and its parameters are shared: Postgres only sees
+   * the GROUP BY expression in SELECT, HAVING and ORDER BY when the placeholders are the same too.
+   */
+  groupedAnnotations: ReadonlySet<string> = new Set()
+  private readonly sharedAnnotations = new Map<string, Sql>()
 
   constructor(
     readonly compiler: Compiler,
@@ -278,6 +284,17 @@ export class Scope implements CompileScope {
 
   findAnnotation(name: string): Expression | undefined {
     return this.annotations.get(name) ?? this.parent?.findAnnotation(name)
+  }
+
+  /** The SQL of an annotation, the same (parameters included) at every use when the query groups by it. */
+  compileAnnotation(name: string, expr: Expression): Sql {
+    if (!this.groupedAnnotations.has(name)) return expr.compile(this)
+    let shared = this.sharedAnnotations.get(name)
+    if (!shared) {
+      shared = expr.compile(this).shareParams()
+      this.sharedAnnotations.set(name, shared)
+    }
+    return shared
   }
 
   col(entry: PathEntry, column: string): Sql {
@@ -508,7 +525,7 @@ export class Scope implements CompileScope {
     const r = this.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
     if (r.kind === 'annotation') {
       if (r.rest.length) throw new FieldError(`Cannot use lookups in a reference: '${name}'.`)
-      return r.expr.compile(this)
+      return this.compileAnnotation(r.name, r.expr)
     }
     if (r.kind !== 'column' || r.rest.length) throw new FieldError(`Cannot resolve expression '${name}'.`)
     if (r.field instanceof CompositePrimaryKey)
@@ -569,7 +586,7 @@ export class Scope implements CompileScope {
       return this.wrapAggregate(
         fn,
         distinct,
-        r.expr.compile(this),
+        this.compileAnnotation(r.name, r.expr),
         agg.filter ? this.compileQ(agg.filter) : undefined,
       )
     }
@@ -690,7 +707,7 @@ export class Scope implements CompileScope {
       return this.compileMultiGroup(r, [[key, value]])
     }
     if (r.kind === 'annotation') {
-      const lhs = r.expr.compile(this)
+      const lhs = this.compileAnnotation(r.name, r.expr)
       return this.compileLookup(lhs, r.expr.outputField(this), r.rest, value, key, true)
     }
     if (r.field instanceof CompositePrimaryKey)
@@ -1208,7 +1225,16 @@ export function compileSelect(
   const root = scope.rootEntry
   for (const [name, expr] of state.annotations) scope.annotations.set(name, expr)
   const grouping = state.groupBy !== null && state.annotations.some(([, e]) => e.containsAggregate)
-  if (grouping) scope.aggregateJoins = true
+  // What to group by: the values() names that were active when aggregating, or everything for a bare values().
+  const groupNames = !grouping
+    ? []
+    : state.groupBy!.length
+      ? state.groupBy!
+      : [...meta.concreteFields.map((f) => f.attname), ...state.annotations.map(([n]) => n)]
+  if (grouping) {
+    scope.aggregateJoins = true
+    scope.groupedAnnotations = new Set(groupNames.filter((n) => scope.annotations.has(n)))
+  }
 
   // WHERE / HAVING
   const where: Sql[] = []
@@ -1234,21 +1260,33 @@ export function compileSelect(
   const outExpr = (e: Expression, compiled: Sql): Sql =>
     opts.rawColumns ? compiled : e.selectSql(compiled, scope)
   const rawIfWrapped = (compiled: Sql, out: Sql): Sql | undefined => (out === compiled ? undefined : compiled)
+  // 1-based select positions of annotations that are selected as they are (not wrapped for reading).
+  const annotationPositions = new Map<string, number>()
+  const groupByNames = (): void => {
+    groupByExprs.length = 0
+    for (const name of groupNames) {
+      const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
+      if (r.kind === 'column') groupByExprs.push(...scope.valueCols(r.entry, r.field, r.rest, name))
+      if (r.kind !== 'annotation') continue
+      const s = scope.compileAnnotation(r.name, r.expr)
+      if (s.containsAggregate) continue
+      // By position when selected: a constant (`'x'`, `1`) can't be grouped by its own SQL.
+      const position = annotationPositions.get(r.name)
+      groupByExprs.push(position ? Sql.raw(String(position)) : s)
+    }
+  }
 
   if (opts.singleColumn) {
     const r = scope.resolvePath(opts.singleColumn.split(LOOKUP_SEP), { allowMulti: true })
     // A composite primary key selects every member (a row value for `("a", "b") IN (SELECT a, b …)`).
-    if (r.kind === 'annotation') select.push(r.expr.compile(scope))
-    else if (r.kind === 'column') select.push(...scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn))
+    if (r.kind === 'annotation') {
+      select.push(scope.compileAnnotation(r.name, r.expr))
+      annotationPositions.set(r.name, select.length)
+    } else if (r.kind === 'column')
+      select.push(...scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn))
     else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
     plan = { kind: 'values', mode: 'flat', columns: [] }
-    if (grouping) {
-      // values('x').annotate(...) used as subquery
-      for (const f of state.groupBy ?? []) {
-        const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
-      }
-    }
+    if (grouping) groupByNames() // values('x').annotate(...) used as subquery
   } else if (state.values) {
     const spec = state.values
     const columns: ValuesPlan['columns'] = []
@@ -1267,10 +1305,11 @@ export function compileSelect(
       const alias = nextColAlias('v')
       if (annotationNames.has(name) && !meta.findField(name)) {
         const expr = scope.findAnnotation(name)!
-        const s = expr.compile(scope)
+        const s = scope.compileAnnotation(name, expr)
         if (s.containsAggregate) selectHasAggregate = true
         const out = outExpr(expr, s)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+        if (out === s) annotationPositions.set(name, select.length)
         columns.push({
           key: name,
           alias,
@@ -1281,7 +1320,7 @@ export function compileSelect(
       }
       const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
       if (r.kind === 'annotation') {
-        const s = r.expr.compile(scope)
+        const s = scope.compileAnnotation(r.name, r.expr)
         const out = outExpr(r.expr, s)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
         columns.push({
@@ -1338,15 +1377,7 @@ export function compileSelect(
       })
     }
     plan = { kind: 'values', mode: spec.kind, columns }
-    if (grouping && state.groupBy) {
-      // GROUP BY the values() fields that were active when aggregating
-      groupByExprs.length = 0
-      for (const f of state.groupBy.length ? state.groupBy : meta.concreteFields.map((x) => x.attname)) {
-        if (annotationNames.has(f)) continue
-        const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
-      }
-    }
+    if (grouping) groupByNames()
   } else {
     // model instances
     const { load, deferred } = resolveLoadedFields(state)
@@ -1499,7 +1530,8 @@ function compileOrderItem(scope: Scope, o: string | OrderBy, plan: ModelPlan | V
       return (c.raw ?? ident(c.alias)).wrap('', dir + pgNulls(scope, desc, true))
   }
   const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
-  if (r.kind === 'annotation') return r.expr.compile(scope).wrap('', dir + pgNulls(scope, desc, true))
+  if (r.kind === 'annotation')
+    return scope.compileAnnotation(r.name, r.expr).wrap('', dir + pgNulls(scope, desc, true))
   if (r.kind !== 'column' || r.rest.some((t) => !TRANSFORMS.has(t)))
     throw new FieldError(`Cannot resolve keyword '${name}' into field for ordering.`)
   const nullable = r.field.null || r.entry !== scope.rootEntry

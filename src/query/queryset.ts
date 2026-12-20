@@ -246,6 +246,15 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
       if (this.state.values && expr.containsAggregate && groupBy === null)
         groupBy = [...this.state.values.fields]
     }
+    // Plain annotations added after values() are selected, so a grouped query groups by them too (as Django does).
+    // An empty list (a bare values()) already means every column and annotation.
+    if (this.state.values && groupBy?.length) {
+      const known = groupBy
+      const added = annotations
+        .slice(this.state.values.annotationStart)
+        .filter(([n, e]) => !e.containsAggregate && !known.includes(n))
+      if (added.length) groupBy = [...known, ...added.map(([n]) => n)]
+    }
     return this.chain({ annotations, groupBy })
   }
 
@@ -411,9 +420,12 @@ export class QuerySet<T = any> implements PromiseLike<T[]>, AsyncIterable<T> {
     if (this.state.isNone) return false
     const conn = await this.connection()
     const compiler = new Compiler(conn.dialect, conn.features)
-    const state: QueryState = { ...this.state, values: null, selectRelated: null, prefetch: [] }
+    // A grouped query keeps its values(): the primary key can't be selected from a group.
+    const grouped = this.state.groupBy !== null
+    const values = grouped ? this.state.values : null
+    const state: QueryState = { ...this.state, values, selectRelated: null, prefetch: [] }
     const inner = compileSelect({ ...state, high: isSliced(state) ? state.high : 1 }, compiler, {
-      singleColumn: this.model._meta.pk.name,
+      singleColumn: grouped ? undefined : this.model._meta.pk.name,
       noOrdering: true,
     }).sql
     const { sql, params } = inner.render(conn.dialect)
