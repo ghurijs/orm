@@ -90,6 +90,8 @@ export interface PathEntry {
   alias: string | null
   model: ModelClass
   scope: Scope
+  /** At most one row per row of the root table (the root itself, foreign keys, one-to-ones). */
+  single?: boolean
 }
 
 type Resolved =
@@ -249,6 +251,12 @@ export class Scope implements CompileScope {
   noJoins = false
   /** Upsert `DO UPDATE` mode: `Excluded()` may be compiled. */
   allowExcluded = false
+  /**
+   * Annotations the query groups by. Each is compiled once and its parameters are shared: Postgres only sees
+   * the GROUP BY expression in SELECT, HAVING and ORDER BY when the placeholders are the same too.
+   */
+  groupedAnnotations: ReadonlySet<string> = new Set()
+  private readonly sharedAnnotations = new Map<string, Sql>()
 
   constructor(
     readonly compiler: Compiler,
@@ -258,7 +266,7 @@ export class Scope implements CompileScope {
   /** A root scope for `model` with base alias. */
   static root(compiler: Compiler, model: ModelClass, alias: string | null = compiler.nextAlias()): Scope {
     const s = new Scope(compiler)
-    s.paths.set('', { alias, model, scope: s })
+    s.paths.set('', { alias, model, scope: s, single: true })
     return s
   }
 
@@ -278,6 +286,17 @@ export class Scope implements CompileScope {
 
   findAnnotation(name: string): Expression | undefined {
     return this.annotations.get(name) ?? this.parent?.findAnnotation(name)
+  }
+
+  /** The SQL of an annotation, the same (parameters included) at every use when the query groups by it. */
+  compileAnnotation(name: string, expr: Expression): Sql {
+    if (!this.groupedAnnotations.has(name)) return expr.compile(this)
+    let shared = this.sharedAnnotations.get(name)
+    if (!shared) {
+      shared = expr.compile(this).shareParams()
+      this.sharedAnnotations.set(name, shared)
+    }
+    return shared
   }
 
   col(entry: PathEntry, column: string): Sql {
@@ -329,7 +348,7 @@ export class Scope implements CompileScope {
     owner.joins.push(
       sql`LEFT JOIN ${ident(target._meta.dbTable)} AS ${ident(alias)} ON ${ident(alias, fk.targetField.column)} = ${this.col(entry, fk.column)}`,
     )
-    const e: PathEntry = { alias, model: target, scope: owner }
+    const e: PathEntry = { alias, model: target, scope: owner, single: entry.single }
     owner.paths.set(key, e)
     return e
   }
@@ -344,7 +363,8 @@ export class Scope implements CompileScope {
     owner.joins.push(
       sql`LEFT JOIN ${ident(rel.relatedModel._meta.dbTable)} AS ${ident(alias)} ON ${ident(alias, fk.column)} = ${this.col(entry, fk.targetField.column)}`,
     )
-    const e: PathEntry = { alias, model: rel.relatedModel, scope: owner }
+    const single = entry.single && rel.oneToOne
+    const e: PathEntry = { alias, model: rel.relatedModel, scope: owner, single }
     owner.paths.set(key, e)
     return e
   }
@@ -508,7 +528,7 @@ export class Scope implements CompileScope {
     const r = this.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
     if (r.kind === 'annotation') {
       if (r.rest.length) throw new FieldError(`Cannot use lookups in a reference: '${name}'.`)
-      return r.expr.compile(this)
+      return this.compileAnnotation(r.name, r.expr)
     }
     if (r.kind !== 'column' || r.rest.length) throw new FieldError(`Cannot resolve expression '${name}'.`)
     if (r.field instanceof CompositePrimaryKey)
@@ -569,7 +589,7 @@ export class Scope implements CompileScope {
       return this.wrapAggregate(
         fn,
         distinct,
-        r.expr.compile(this),
+        this.compileAnnotation(r.name, r.expr),
         agg.filter ? this.compileQ(agg.filter) : undefined,
       )
     }
@@ -690,7 +710,7 @@ export class Scope implements CompileScope {
       return this.compileMultiGroup(r, [[key, value]])
     }
     if (r.kind === 'annotation') {
-      const lhs = r.expr.compile(this)
+      const lhs = this.compileAnnotation(r.name, r.expr)
       return this.compileLookup(lhs, r.expr.outputField(this), r.rest, value, key, true)
     }
     if (r.field instanceof CompositePrimaryKey)
@@ -1208,7 +1228,21 @@ export function compileSelect(
   const root = scope.rootEntry
   for (const [name, expr] of state.annotations) scope.annotations.set(name, expr)
   const grouping = state.groupBy !== null && state.annotations.some(([, e]) => e.containsAggregate)
-  if (grouping) scope.aggregateJoins = true
+  // What to group by: the values() names that were active when aggregating, or everything for a bare values().
+  const groupNames = !grouping
+    ? []
+    : state.groupBy!.length
+      ? state.groupBy!
+      : [...meta.concreteFields.map((f) => f.attname), ...state.annotations.map(([n]) => n)]
+  if (grouping) {
+    scope.aggregateJoins = true
+    scope.groupedAnnotations = new Set(groupNames.filter((n) => scope.annotations.has(n)))
+  } else if (state.annotations.some(([, e]) => e.containsAggregate)) {
+    // An aggregate added before (or without) values() is computed per object: see groupByObject().
+    scope.groupedAnnotations = new Set(
+      state.annotations.filter(([, e]) => !e.containsAggregate).map(([n]) => n),
+    )
+  }
 
   // WHERE / HAVING
   const where: Sql[] = []
@@ -1225,7 +1259,6 @@ export function compileSelect(
   const select: Sql[] = []
   let plan: ModelPlan | ValuesPlan
   const groupByExprs: Sql[] = []
-  let selectHasAggregate = false
   let aliasN = 0
   const nextColAlias = (p: string) => `${p}${aliasN++}`
   // What the driver reads: 64-bit integers as text on SQLite/D1 (exact), unless the caller wants stored values.
@@ -1234,21 +1267,53 @@ export function compileSelect(
   const outExpr = (e: Expression, compiled: Sql): Sql =>
     opts.rawColumns ? compiled : e.selectSql(compiled, scope)
   const rawIfWrapped = (compiled: Sql, out: Sql): Sql | undefined => (out === compiled ? undefined : compiled)
+  // 1-based select positions of annotations that are selected as they are (not wrapped for reading).
+  const annotationPositions = new Map<string, number>()
+  const groupByAnnotation = (name: string, expr: Expression): void => {
+    const s = scope.compileAnnotation(name, expr)
+    if (s.containsAggregate) return
+    // By position when selected: a constant (`'x'`, `1`) can't be grouped by its own SQL.
+    const position = annotationPositions.get(name)
+    groupByExprs.push(position ? Sql.raw(String(position)) : s)
+  }
+  const groupByNames = (): void => {
+    groupByExprs.length = 0
+    for (const name of groupNames) {
+      const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
+      if (r.kind === 'column') groupByExprs.push(...scope.valueCols(r.entry, r.field, r.rest, name))
+      if (r.kind === 'annotation') groupByAnnotation(r.name, r.expr)
+    }
+  }
+  /**
+   * One group per object, for aggregates that were not added after values() (Django groups by every column of the
+   * model then): the selected columns, the plain annotations, and the primary key of the table and of each object
+   * joined to it, so any of their columns can be used in HAVING and ORDER BY on Postgres too.
+   */
+  const groupByObject = (): void => {
+    for (const name of scope.groupedAnnotations) groupByAnnotation(name, scope.annotations.get(name)!)
+    const grouped = new Set(groupByExprs.map((g) => (g.chunks.length === 1 ? g.chunks[0] : undefined)))
+    for (const entry of scope.paths.values()) {
+      if (!entry.single) continue
+      for (const f of entry.model._meta.pkFields) {
+        const col = scope.col(entry, f.column)
+        if (!grouped.has(col.chunks[0])) groupByExprs.push(col)
+      }
+    }
+  }
 
   if (opts.singleColumn) {
     const r = scope.resolvePath(opts.singleColumn.split(LOOKUP_SEP), { allowMulti: true })
     // A composite primary key selects every member (a row value for `("a", "b") IN (SELECT a, b …)`).
-    if (r.kind === 'annotation') select.push(r.expr.compile(scope))
-    else if (r.kind === 'column') select.push(...scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn))
-    else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
+    if (r.kind === 'annotation') {
+      select.push(scope.compileAnnotation(r.name, r.expr))
+      annotationPositions.set(r.name, select.length)
+    } else if (r.kind === 'column') {
+      const cols = scope.valueCols(r.entry, r.field, r.rest, opts.singleColumn)
+      select.push(...cols)
+      groupByExprs.push(...cols)
+    } else throw new FieldError(`Cannot select '${opts.singleColumn}'.`)
     plan = { kind: 'values', mode: 'flat', columns: [] }
-    if (grouping) {
-      // values('x').annotate(...) used as subquery
-      for (const f of state.groupBy ?? []) {
-        const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
-      }
-    }
+    if (grouping) groupByNames() // values('x').annotate(...) used as subquery
   } else if (state.values) {
     const spec = state.values
     const columns: ValuesPlan['columns'] = []
@@ -1267,10 +1332,10 @@ export function compileSelect(
       const alias = nextColAlias('v')
       if (annotationNames.has(name) && !meta.findField(name)) {
         const expr = scope.findAnnotation(name)!
-        const s = expr.compile(scope)
-        if (s.containsAggregate) selectHasAggregate = true
+        const s = scope.compileAnnotation(name, expr)
         const out = outExpr(expr, s)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+        if (out === s) annotationPositions.set(name, select.length)
         columns.push({
           key: name,
           alias,
@@ -1281,7 +1346,7 @@ export function compileSelect(
       }
       const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
       if (r.kind === 'annotation') {
-        const s = r.expr.compile(scope)
+        const s = scope.compileAnnotation(r.name, r.expr)
         const out = outExpr(r.expr, s)
         select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
         columns.push({
@@ -1338,15 +1403,7 @@ export function compileSelect(
       })
     }
     plan = { kind: 'values', mode: spec.kind, columns }
-    if (grouping && state.groupBy) {
-      // GROUP BY the values() fields that were active when aggregating
-      groupByExprs.length = 0
-      for (const f of state.groupBy.length ? state.groupBy : meta.concreteFields.map((x) => x.attname)) {
-        if (annotationNames.has(f)) continue
-        const rr = scope.resolvePath(f.split(LOOKUP_SEP), { allowMulti: true })
-        if (rr.kind === 'column') groupByExprs.push(...scope.valueCols(rr.entry, rr.field, rr.rest, f))
-      }
-    }
+    if (grouping) groupByNames()
   } else {
     // model instances
     const { load, deferred } = resolveLoadedFields(state)
@@ -1421,10 +1478,10 @@ export function compileSelect(
     }
     for (const [name, expr] of state.annotations) {
       const alias = nextColAlias('a')
-      const s = expr.compile(scope)
-      if (s.containsAggregate) selectHasAggregate = true
+      const s = scope.compileAnnotation(name, expr)
       const out = outExpr(expr, s)
       select.push(new Sql().append(out).append(` AS ${ident(alias).chunks[0]}`))
+      if (out === s) annotationPositions.set(name, select.length)
       modelPlan.annotations.push({ name, alias, expr, raw: rawIfWrapped(s, out) })
     }
     plan = modelPlan
@@ -1438,6 +1495,9 @@ export function compileSelect(
     }
   }
 
+  const aggregated = [...select, ...having, ...orderParts].some((s) => s.containsAggregate)
+  if (aggregated && !grouping) groupByObject()
+
   const out = new Sql([state.distinct ? 'SELECT DISTINCT ' : 'SELECT '])
   out.append(Sql.join(select))
   out.append(' FROM ').append(ident(meta.dbTable)).append(' AS ').append(ident(root.alias!))
@@ -1449,8 +1509,7 @@ export function compileSelect(
         ' AND ',
       ),
     )
-  const needsGroup = grouping || (selectHasAggregate && groupByExprs.length > 0) || having.length > 0
-  if (needsGroup && groupByExprs.length) out.append(' GROUP BY ').append(Sql.join(groupByExprs))
+  if ((grouping || aggregated) && groupByExprs.length) out.append(' GROUP BY ').append(Sql.join(groupByExprs))
   if (having.length) out.append(' HAVING ').append(Sql.join(having, ' AND '))
   if (orderParts.length) out.append(' ORDER BY ').append(Sql.join(orderParts))
   if (!opts.noLimit) appendLimit(out, state, compiler.dialect)
@@ -1499,7 +1558,8 @@ function compileOrderItem(scope: Scope, o: string | OrderBy, plan: ModelPlan | V
       return (c.raw ?? ident(c.alias)).wrap('', dir + pgNulls(scope, desc, true))
   }
   const r = scope.resolvePath(name.split(LOOKUP_SEP), { allowMulti: true })
-  if (r.kind === 'annotation') return r.expr.compile(scope).wrap('', dir + pgNulls(scope, desc, true))
+  if (r.kind === 'annotation')
+    return scope.compileAnnotation(r.name, r.expr).wrap('', dir + pgNulls(scope, desc, true))
   if (r.kind !== 'column' || r.rest.some((t) => !TRANSFORMS.has(t)))
     throw new FieldError(`Cannot resolve keyword '${name}' into field for ordering.`)
   const nullable = r.field.null || r.entry !== scope.rootEntry

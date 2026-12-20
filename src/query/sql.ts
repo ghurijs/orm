@@ -7,7 +7,11 @@
 export type Dialect = 'sqlite' | 'postgresql'
 
 export class Param {
-  constructor(readonly value: unknown) {}
+  constructor(
+    readonly value: unknown,
+    /** On Postgres every use of this parameter gets the same `$n`. */
+    readonly shared = false,
+  ) {}
 }
 
 type Chunk = string | Param
@@ -59,14 +63,25 @@ export class Sql {
     return this
   }
 
+  /** A copy whose parameters keep one placeholder on Postgres, however often the copy is used in a statement. */
+  shareParams(): Sql {
+    const s = new Sql(this.chunks.map((c) => (c instanceof Param ? new Param(c.value, true) : c)))
+    s.containsAggregate = this.containsAggregate
+    return s
+  }
+
   render(dialect: Dialect): { sql: string; params: unknown[] } {
     const params: unknown[] = []
+    const shared = new Map<Param, string>()
     let text = ''
     for (const c of this.chunks) {
       if (typeof c === 'string') text += c
+      else if (shared.has(c)) text += shared.get(c)
       else {
         params.push(c.value)
-        text += dialect === 'postgresql' ? `$${params.length}` : '?'
+        const placeholder = dialect === 'postgresql' ? `$${params.length}` : '?'
+        if (c.shared && dialect === 'postgresql') shared.set(c, placeholder)
+        text += placeholder
       }
     }
     return { sql: text, params }
